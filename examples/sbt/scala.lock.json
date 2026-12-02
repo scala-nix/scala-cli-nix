@@ -1,4 +1,6 @@
 {
+  "extraDependencies": [
+  ],
   "kind": "sbt",
   "modules": {
     "root": {
@@ -193,24 +195,12 @@
   },
   "pluginDependencies": [
     {
-      "sha256": "54x3kuWVVO2KI9GKEuOg0veiRCF+z4liFHf2OuwHTxU=",
-      "url": "https://repo1.maven.org/maven2/cglib/cglib-nodep/2.2.2/cglib-nodep-2.2.2.jar"
-    },
-    {
       "sha256": "ILLu3U6zsWtrr59PR3AdaeK/AyRKs+ZhJpNzI+Cdqzw=",
       "url": "https://repo1.maven.org/maven2/cglib/cglib-nodep/2.2.2/cglib-nodep-2.2.2.pom"
     },
     {
-      "sha256": "F1yGFGprHu/Ikd+ema7xcc/WSZi6HAHFBF3lau+XeMs=",
-      "url": "https://repo1.maven.org/maven2/cglib/cglib/3.1/cglib-3.1.jar"
-    },
-    {
       "sha256": "I52fk1pGXB7mVl2Q0A1Uza760Xod0U96klqVlnAbCPQ=",
       "url": "https://repo1.maven.org/maven2/cglib/cglib/3.1/cglib-3.1.pom"
-    },
-    {
-      "sha256": "l4RavkKm7B1yNEapz+A1VlRCYZyvugN0EXpUltNlHok=",
-      "url": "https://repo1.maven.org/maven2/com/github/sbt/junit-interface/0.13.3/junit-interface-0.13.3.jar"
     },
     {
       "sha256": "6Ciqe6koHUp37NomRGDjGHrPetDgnHt7tyVM6W7Uk4g=",
@@ -225,16 +215,8 @@
       "url": "https://repo1.maven.org/maven2/jline/jline/2.14.6/jline-2.14.6.pom"
     },
     {
-      "sha256": "WXIfCAXiI9hLkGd4h9n/Vn3FNNfFAsqQPAwrF/BcEWo=",
-      "url": "https://repo1.maven.org/maven2/junit/junit/4.12/junit-4.12.jar"
-    },
-    {
       "sha256": "kPFj944/+28cetl96efrpO6iWAcUG4XW0SvmfKJUScQ=",
       "url": "https://repo1.maven.org/maven2/junit/junit/4.12/junit-4.12.pom"
-    },
-    {
-      "sha256": "jklbY0Rp1k+4rPo0laBly6zIoP/1XOHjEAe+TBbcV9M=",
-      "url": "https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar"
     },
     {
       "sha256": "Vptpd+5GA8llwcRsMFj6bpaSkbAWDraWTdCSzYnq3ZQ=",
@@ -243,10 +225,6 @@
     {
       "sha256": "Y91KOTqcDfyzFO/oOHGkHSQ7yNIAy8fy0ZfzDaeCOdg=",
       "url": "https://repo1.maven.org/maven2/org/apache/apache/30/apache-30.pom"
-    },
-    {
-      "sha256": "e5a/PuaJSau1vEZVWawnDgVRWW+jRSP934kOxBjd4Tw=",
-      "url": "https://repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.14.0/commons-lang3-3.14.0.jar"
     },
     {
       "sha256": "EQQ4hjutN8KPkGv4cBbjjHqMdYujIeCdEdxaI2Oo554=",
@@ -261,16 +239,8 @@
       "url": "https://repo1.maven.org/maven2/org/easymock/easymock-parent/3.3.1/easymock-parent-3.3.1.pom"
     },
     {
-      "sha256": "ELVvoSGlFjG+KDQDyV6D9yAEceoXtWRlODi1g6FL51A=",
-      "url": "https://repo1.maven.org/maven2/org/easymock/easymock/3.3.1/easymock-3.3.1.jar"
-    },
-    {
       "sha256": "eziOTNarNJFBp+UEDRROhkJxI+xJvxwxGq/Fvf4jDpA=",
       "url": "https://repo1.maven.org/maven2/org/easymock/easymock/3.3.1/easymock-3.3.1.pom"
-    },
-    {
-      "sha256": "Zv3vkelzk0jfeglqo4SlaF9Oh1WEzOiThqekclHE2Ok=",
-      "url": "https://repo1.maven.org/maven2/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar"
     },
     {
       "sha256": "/eOGp5BRc6GxA95quCBydYS1DQ4yKC4nl3h8IKZP+pM=",
@@ -279,10 +249,6 @@
     {
       "sha256": "bVNflO+2Y722gsnyelAzU5RogAlkK6epZ3UEvBvkEps=",
       "url": "https://repo1.maven.org/maven2/org/hamcrest/hamcrest-parent/1.3/hamcrest-parent-1.3.pom"
-    },
-    {
-      "sha256": "0Zwe9DzNnLGzlGa7LxyORcK2dS8eE6PftgCWVD0Xkfo=",
-      "url": "https://repo1.maven.org/maven2/org/javassist/javassist/3.19.0-GA/javassist-3.19.0-GA.jar"
     },
     {
       "sha256": "cH5C9sERmr7WBwFPjGhtQOLAP72wxUyHUBnTJbool/U=",
@@ -297,20 +263,12 @@
       "url": "https://repo1.maven.org/maven2/org/objenesis/objenesis-parent/2.1/objenesis-parent-2.1.pom"
     },
     {
-      "sha256": "x0MwzGuAbIBP0350SHtP5dfCdQxeFfvG76E73uG974A=",
-      "url": "https://repo1.maven.org/maven2/org/objenesis/objenesis/2.1/objenesis-2.1.jar"
-    },
-    {
       "sha256": "QFTxhhN+O4SafCPJ6EbNV9ii/jLBfUxivUIFEtdMPT8=",
       "url": "https://repo1.maven.org/maven2/org/objenesis/objenesis/2.1/objenesis-2.1.pom"
     },
     {
       "sha256": "wu2r9BKKU030uLSwubVi6U8kK6lawk3GFIVDK4oYjjI=",
       "url": "https://repo1.maven.org/maven2/org/ow2/asm/asm-parent/5.0.3/asm-parent-5.0.3.pom"
-    },
-    {
-      "sha256": "ccT3jkN7j9zZzA39Kr6owInrZ3AFpqXP8yAgbMUrRsw=",
-      "url": "https://repo1.maven.org/maven2/org/ow2/asm/asm/5.0.3/asm-5.0.3.jar"
     },
     {
       "sha256": "fTRlP/5ivncU0vGWlmChffnsGxnYJQxPA9sRI8grpqA=",
@@ -321,16 +279,8 @@
       "url": "https://repo1.maven.org/maven2/org/ow2/ow2/1.3/ow2-1.3.pom"
     },
     {
-      "sha256": "mOwREl6X+oAHbaShsf3fx5UZUKINzwiZ50McQq5+wBY=",
-      "url": "https://repo1.maven.org/maven2/org/powermock/powermock-api-easymock/1.6.2/powermock-api-easymock-1.6.2.jar"
-    },
-    {
       "sha256": "0mtqBK4q7FKwN2ohOZdEY7ukVaVX1ZwlsubSsU48c5A=",
       "url": "https://repo1.maven.org/maven2/org/powermock/powermock-api-easymock/1.6.2/powermock-api-easymock-1.6.2.pom"
-    },
-    {
-      "sha256": "ieMtDFPawRTqXmUGsUDPRBp5ZL3nq7psqsqjz/oJ8Oo=",
-      "url": "https://repo1.maven.org/maven2/org/powermock/powermock-api-support/1.6.2/powermock-api-support-1.6.2.jar"
     },
     {
       "sha256": "6g4GXglWUd67T+H8e36PjTtKFNvfH/1b7fOwdUE0t8M=",
@@ -341,24 +291,12 @@
       "url": "https://repo1.maven.org/maven2/org/powermock/powermock-api/1.6.2/powermock-api-1.6.2.pom"
     },
     {
-      "sha256": "SMxFUCyqNMAXkRxvFTsCad+nMexwb7GWByyLDZOMRDM=",
-      "url": "https://repo1.maven.org/maven2/org/powermock/powermock-core/1.6.2/powermock-core-1.6.2.jar"
-    },
-    {
       "sha256": "r0CzNnrE1PSljk2eL1TteAKfIrPhPPdMNfvZHcs3UpI=",
       "url": "https://repo1.maven.org/maven2/org/powermock/powermock-core/1.6.2/powermock-core-1.6.2.pom"
     },
     {
-      "sha256": "05EdAQqVTd2RLW1PXd5e7QvWU1k2ZUxpqbY3iaCwhyM=",
-      "url": "https://repo1.maven.org/maven2/org/powermock/powermock-module-junit4-common/1.6.2/powermock-module-junit4-common-1.6.2.jar"
-    },
-    {
       "sha256": "iVoXrxvVFjWmXnYHDeDS9Zv6KH53+IClsp6pawb3kWI=",
       "url": "https://repo1.maven.org/maven2/org/powermock/powermock-module-junit4-common/1.6.2/powermock-module-junit4-common-1.6.2.pom"
-    },
-    {
-      "sha256": "wMvaqBoZuTCVkJ3kGv7et9SZuCiYSkURpvINk3pwpnw=",
-      "url": "https://repo1.maven.org/maven2/org/powermock/powermock-module-junit4/1.6.2/powermock-module-junit4-1.6.2.jar"
     },
     {
       "sha256": "d1LBp9cJ/DmF/FxBE4s9b7X0zjnW8p+6FcwwIyXYlww=",
@@ -367,10 +305,6 @@
     {
       "sha256": "T9Pcr8OB7n4N72CemkVA1qCXdW3/9CXO1E9re7/ftUc=",
       "url": "https://repo1.maven.org/maven2/org/powermock/powermock-modules/1.6.2/powermock-modules-1.6.2.pom"
-    },
-    {
-      "sha256": "lMDqVFmQ8eQ53nfkttr+MgkNYnbrQ6md+eUMbIhF1X0=",
-      "url": "https://repo1.maven.org/maven2/org/powermock/powermock-reflect/1.6.2/powermock-reflect-1.6.2.jar"
     },
     {
       "sha256": "Kf+k02kFjHPzVUDshTJDPB3XpCbIq1Oj/gI/i5QFmnY=",
@@ -397,40 +331,12 @@
       "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-compiler/2.12.19/scala-compiler-2.12.19.pom"
     },
     {
-      "sha256": "yIZ211xpchtxfqbEQezgT/8mKrq50hCik2q8K+NzH6I=",
-      "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-compiler/2.12.20/scala-compiler-2.12.20.jar"
-    },
-    {
-      "sha256": "0EuDcRBCOxRZc/mmUWq2r9nAnFBUO4x8Y6xskK1MyqM=",
-      "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-compiler/2.12.20/scala-compiler-2.12.20.pom"
-    },
-    {
       "sha256": "xWRrvRqO5wpJ2wFzEuzcGvK1YC7AEGxD+LipcUz6y1Q=",
       "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-library/2.12.19/scala-library-2.12.19.pom"
     },
     {
-      "sha256": "TYqPmEzOMaMpok8QsL8zbwQstirrQ1KQobICQxVM/Ms=",
-      "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-library/2.12.20/scala-library-2.12.20.jar"
-    },
-    {
-      "sha256": "lMMVtMUaTI0KM/F34WDdrWO2hZX+s5l/oleRxaFKA8k=",
-      "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-library/2.12.20/scala-library-2.12.20.pom"
-    },
-    {
       "sha256": "GNZ5cJAKV5rrHOa3XQao0PmkkQljVvibxRodPlhYsqc=",
       "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.12.19/scala-reflect-2.12.19.pom"
-    },
-    {
-      "sha256": "XxkUzcenBYDqYDjZKeuyVzbs8iNPZ34tR/iksryB4fs=",
-      "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.12.20/scala-reflect-2.12.20.jar"
-    },
-    {
-      "sha256": "YVHES17En36VVUUNas5H6ZQSm1ERGc82QEXhiGSvjpY=",
-      "url": "https://repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.12.20/scala-reflect-2.12.20.pom"
-    },
-    {
-      "sha256": "FfcLOLuV8wAv7JrqVAMPGbtOz7rWTGdCS15f6gnNdJ4=",
-      "url": "https://repo1.maven.org/maven2/org/scala-sbt/test-interface/1.0/test-interface-1.0.jar"
     },
     {
       "sha256": "YboGqdDCJuEPBIAE/Ov7MA/dmwd9Be1QLph1MkyLdi4=",
@@ -441,16 +347,8 @@
       "url": "https://repo1.maven.org/maven2/org/sonatype/oss/oss-parent/9/oss-parent-9.pom"
     },
     {
-      "sha256": "b8mRgprxcI0VrqUMZvC+rc0s/raWjgsvVcGwkJiD/hY=",
-      "url": "https://repo1.maven.org/maven2/xerces/xercesImpl/2.12.2/xercesImpl-2.12.2.jar"
-    },
-    {
       "sha256": "sJjGPfGmz+qIy1vzxrrZAu1CH69xKOL5IIO6E1F3KNk=",
       "url": "https://repo1.maven.org/maven2/xerces/xercesImpl/2.12.2/xercesImpl-2.12.2.pom"
-    },
-    {
-      "sha256": "qECWgXZkVoS7Aa7TduBnqzlhSIX57uRKvjWl8g6+f60=",
-      "url": "https://repo1.maven.org/maven2/xml-apis/xml-apis/1.4.01/xml-apis-1.4.01.jar"
     },
     {
       "sha256": "Cagv8VCshr+jEUXgpq/YmgLkUEeF9doRLk+uFCUCDpI=",
@@ -6390,6 +6288,8 @@
       }
     ]
   },
+  "scanKeys": [
+  ],
   "sources": [
     "src/main/scala/Main.scala"
   ],

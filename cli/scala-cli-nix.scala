@@ -201,6 +201,12 @@ case class SbtToolchainLock(
   * `pluginDependencies` is the meta-build's plugin closure (empty when the
   * project has no `project/plugins.sbt`). It is project-specific, so it sits
   * here rather than in `sbt` where it would break toolchain sharing.
+  *
+  * `extraDependencies` is the resolved closure of what the `scanKeys` held
+  * (`lock-sbt --scan-key`): artifacts a plugin resolves at task time, outside
+  * any module's `update`. They go into the sandbox's Coursier cache but never
+  * onto an app's runtime classpath. `scanKeys` is recorded so that a later
+  * `lock-sbt` without `--scan-key` scans the same keys again.
   */
 case class SbtLockFile(
     version: Int,
@@ -209,6 +215,8 @@ case class SbtLockFile(
     resourceDirs: List[String],
     modules: Map[String, SbtModuleLock],
     pluginDependencies: List[ArtifactEntry],
+    scanKeys: List[String],
+    extraDependencies: List[ArtifactEntry],
     sbt: SbtToolchainLock
 ) derives Codec.AsObject
 
@@ -538,6 +546,11 @@ def fetchArtifactsForced(
 val cacheDir: File = Cache.create().getLocation()
 val cachePath: Path = Path.fromNioPath(cacheDir.toPath)
 
+def cachePathForUrlIn(root: Path, url: String): Path = {
+  val relative = url.replaceFirst("://", "/").replace("+", "%2B")
+  root / relative
+}
+
 def cacheFileForUrl(url: String): File = {
   val relative = url.replaceFirst("://", "/").replace("+", "%2B")
   File(cacheDir, relative)
@@ -546,19 +559,90 @@ def cacheFileForUrl(url: String): File = {
 def cachePathForUrl(url: String): Path =
   Path.fromNioPath(cacheFileForUrl(url).toPath)
 
-def findPomForJar(jarUrl: String): IO[Option[Path]] = {
-  val directPom = cachePathForUrl(jarUrl.stripSuffix(".jar") + ".pom")
-  Files[IO].exists(directPom).flatMap {
-    case true  => IO.pure(Some(directPom))
-    case false =>
-      // Classifier JAR: .../artifactId/version/artifactId-version-classifier.jar
-      val jarFile = cacheFileForUrl(jarUrl)
-      val dir = jarFile.getParentFile
-      val version = dir.getName
-      val artifactId = dir.getParentFile.getName
-      val basePom =
-        Path.fromNioPath(File(dir, s"$artifactId-$version.pom").toPath)
-      Files[IO].exists(basePom).map(Option.when(_)(basePom))
+private def existingCachePath(url: String, root: Path): IO[Option[Path]] = {
+  val primary = cachePathForUrlIn(root, url)
+  Files[IO].exists(primary).flatMap {
+    case true => IO.pure(Some(primary))
+    case false if root != cachePath =>
+      val fallback = cachePathForUrlIn(cachePath, url)
+      Files[IO].exists(fallback).map(Option.when(_)(fallback))
+    case false => IO.pure(None)
+  }
+}
+
+def findPomForJarIn(jarUrl: String, root: Path): IO[Option[Path]] =
+  if (!jarUrl.endsWith(".jar")) IO.pure(None)
+  else {
+    val directPomUrl = jarUrl.stripSuffix(".jar") + ".pom"
+    existingCachePath(directPomUrl, root).flatMap {
+      case some @ Some(_) => IO.pure(some)
+      case None =>
+        // Classifier JAR: .../artifactId/version/artifactId-version-classifier.jar
+        val jarPath = cachePathForUrlIn(root, jarUrl)
+        val candidate = for {
+          dir <- jarPath.parent
+          artifactDir <- dir.parent
+          version = dir.fileName.toString
+          artifactId = artifactDir.fileName.toString
+        } yield (dir / s"$artifactId-$version.pom", s"$artifactId-$version.pom")
+        candidate match {
+          case None => IO.pure(None)
+          case Some((basePom, pomName)) =>
+            Files[IO].exists(basePom).flatMap {
+              case true => IO.pure(Some(basePom))
+              case false if root != cachePath =>
+                cachePathForUrl(jarUrl).parent match {
+                  case None => IO.pure(None)
+                  case Some(fallbackDir) =>
+                    val fallbackBase = fallbackDir / pomName
+                    Files[IO]
+                      .exists(fallbackBase)
+                      .map(Option.when(_)(fallbackBase))
+                }
+              case false => IO.pure(None)
+            }
+        }
+    }
+  }
+
+def findPomForJar(jarUrl: String): IO[Option[Path]] =
+  findPomForJarIn(jarUrl, cachePath)
+
+/** Derive the sibling Ivy descriptor URL for an Ivy-layout JAR URL
+  * (`.../<rev>/jars/<name>.jar` -> `.../<rev>/ivys/ivy.xml`).
+  */
+def ivyXmlUrlForJar(jarUrl: String): Option[String] = {
+  val idx = jarUrl.lastIndexOf("/jars/")
+  if (idx < 0 || !jarUrl.endsWith(".jar")) None
+  else Some(jarUrl.substring(0, idx) + "/ivys/ivy.xml")
+}
+
+def findIvyXmlForJarIn(jarUrl: String, root: Path): IO[Option[(String, Path)]] =
+  ivyXmlUrlForJar(jarUrl) match {
+    case None => IO.pure(None)
+    case Some(ivyUrl) =>
+      existingCachePath(ivyUrl, root).map(_.map(p => (ivyUrl, p)))
+  }
+
+/** Map a local file inside a Coursier cache root back to its `http://` or
+  * `https://` URL. Returns `None` if `file` lies outside `root` or is not under
+  * an HTTP(S) protocol directory (e.g. `file://` local artifacts).
+  */
+def urlForCachePathIn(root: Path, file: Path): Option[String] = {
+  val prefix = root.toString.stripSuffix("/") + "/"
+  val fileStr = file.toString
+  if (!fileStr.startsWith(prefix)) None
+  else {
+    val relative = fileStr.stripPrefix(prefix)
+    val slash = relative.indexOf('/')
+    if (slash <= 0) None
+    else {
+      val proto = relative.substring(0, slash)
+      val rest = relative.substring(slash + 1).replace("%2B", "+")
+      Option.when((proto == "https" || proto == "http") && rest.nonEmpty)(
+        s"$proto://$rest"
+      )
+    }
   }
 }
 
@@ -675,7 +759,8 @@ def repoBaseForPom(pomPath: Path, pomUrl: String): IO[String] =
   */
 def collectAccumulatedProperties(
     pomPath: Path,
-    repoBase: String
+    repoBase: String,
+    root: Path = cachePath
 ): IO[Map[String, String]] = {
   def loop(
       current: Path,
@@ -688,11 +773,10 @@ def collectAccumulatedProperties(
         case Some((g, a, v)) if repoBase.nonEmpty =>
           val groupPath = g.replace('.', '/')
           val parentUrl = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
-          val parentPath = cachePathForUrl(parentUrl)
-          Files[IO].exists(parentPath).flatMap {
-            case true =>
+          existingCachePath(parentUrl, root).flatMap {
+            case Some(parentPath) =>
               loop(parentPath, acc).map(parentAcc => parentAcc ++ ownProps)
-            case false => IO.pure(acc ++ ownProps)
+            case None => IO.pure(acc ++ ownProps)
           }
         case _ => IO.pure(acc ++ ownProps)
       }
@@ -702,7 +786,8 @@ def collectAccumulatedProperties(
 
 def collectParentPoms(
     pomPath: Path,
-    repoBase: String
+    repoBase: String,
+    root: Path = cachePath
 )(using HashCache): IO[List[ArtifactEntry]] = {
   def loop(current: Path, acc: List[ArtifactEntry]): IO[List[ArtifactEntry]] =
     extractParent(current).flatMap {
@@ -710,13 +795,12 @@ def collectParentPoms(
         val groupPath = groupId.replace('.', '/')
         val url =
           s"$repoBase$groupPath/$artifactId/$version/$artifactId-$version.pom"
-        val parentPomPath = cachePathForUrl(url)
-        Files[IO].exists(parentPomPath).flatMap {
-          case true =>
+        existingCachePath(url, root).flatMap {
+          case Some(parentPomPath) =>
             sha256Base64(parentPomPath).flatMap { hash =>
               loop(parentPomPath, ArtifactEntry(url, hash) :: acc)
             }
-          case false =>
+          case None =>
             IO.pure(acc.reverse)
         }
       case _ =>
@@ -737,7 +821,8 @@ def collectParentPoms(
   */
 private def collectBomCoordsFromChain(
     pomPath: Path,
-    repoBase: String
+    repoBase: String,
+    root: Path = cachePath
 ): IO[List[(String, String, String)]] = {
   def loop(
       current: Path,
@@ -745,17 +830,16 @@ private def collectBomCoordsFromChain(
   ): IO[List[(String, String, String)]] =
     for {
       content <- readFile(current)
-      props <- collectAccumulatedProperties(current, repoBase)
+      props <- collectAccumulatedProperties(current, repoBase, root)
       projectVersion = parsePomVersion(content)
       boms = parseImportedBoms(content, projectVersion, props)
       next <- extractParent(current).flatMap {
         case Some((g, a, v)) if repoBase.nonEmpty =>
           val groupPath = g.replace('.', '/')
           val parentUrl = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
-          val parentPath = cachePathForUrl(parentUrl)
-          Files[IO].exists(parentPath).flatMap {
-            case true  => loop(parentPath, acc ++ boms)
-            case false => IO.pure(acc ++ boms)
+          existingCachePath(parentUrl, root).flatMap {
+            case Some(parentPath) => loop(parentPath, acc ++ boms)
+            case None             => IO.pure(acc ++ boms)
           }
         case _ => IO.pure(acc ++ boms)
       }
@@ -766,11 +850,12 @@ private def collectBomCoordsFromChain(
 def collectImportedBoms(
     pomPath: Path,
     repoBase: String,
-    visited: Set[String] = Set.empty
+    visited: Set[String] = Set.empty,
+    root: Path = cachePath
 )(using HashCache): IO[List[ArtifactEntry]] =
   if (repoBase.isEmpty) IO.pure(Nil)
   else
-    collectBomCoordsFromChain(pomPath, repoBase).flatMap { boms =>
+    collectBomCoordsFromChain(pomPath, repoBase, root).flatMap { boms =>
       boms.distinct
         .foldLeftM((List.empty[ArtifactEntry], visited)) {
           case ((acc, seen), (g, a, v)) =>
@@ -779,19 +864,19 @@ def collectImportedBoms(
             else {
               val groupPath = g.replace('.', '/')
               val url = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
-              val bomPomPath = cachePathForUrl(url)
-              Files[IO].exists(bomPomPath).flatMap {
-                case false => IO.pure((acc, seen + key))
-                case true  =>
+              existingCachePath(url, root).flatMap {
+                case None => IO.pure((acc, seen + key))
+                case Some(bomPomPath) =>
                   for {
                     hash <- sha256Base64(bomPomPath)
                     bomEntry = ArtifactEntry(url, hash)
-                    parents <- collectParentPoms(bomPomPath, repoBase)
+                    parents <- collectParentPoms(bomPomPath, repoBase, root)
                     nestedSeen = seen + key
                     nested <- collectImportedBoms(
                       bomPomPath,
                       repoBase,
-                      nestedSeen
+                      nestedSeen,
+                      root
                     )
                   } yield (acc ++ (bomEntry :: parents) ++ nested, nestedSeen)
               }
@@ -860,7 +945,8 @@ def parseDependencyManagement(
   */
 def collectAccumulatedDependencyManagement(
     pomPath: Path,
-    repoBase: String
+    repoBase: String,
+    root: Path = cachePath
 ): IO[Map[(String, String), String]] = {
   def loop(
       current: Path,
@@ -873,10 +959,9 @@ def collectAccumulatedDependencyManagement(
         case Some((g, a, v)) if repoBase.nonEmpty =>
           val groupPath = g.replace('.', '/')
           val parentUrl = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
-          val parentPath = cachePathForUrl(parentUrl)
-          Files[IO].exists(parentPath).flatMap {
-            case true  => loop(parentPath, acc).map(_ ++ own)
-            case false => IO.pure(acc ++ own)
+          existingCachePath(parentUrl, root).flatMap {
+            case Some(parentPath) => loop(parentPath, acc).map(_ ++ own)
+            case None             => IO.pure(acc ++ own)
           }
         case _ => IO.pure(acc ++ own)
       }
@@ -932,15 +1017,20 @@ def parseImportedBoms(
   * `collectAccumulatedDependencyManagement`.
   */
 def collectDeclaredPoms(
-    resolvedPomPaths: List[Path],
-    resolvedUrls: Set[String]
+    resolvedPoms: List[(Path, String)],
+    resolvedUrls: Set[String],
+    root: Path = cachePath
 )(using HashCache, Repos): IO[List[ArtifactEntry]] =
-  resolvedPomPaths
-    .flatTraverse { pomPath =>
+  resolvedPoms
+    .flatTraverse { (pomPath, pomUrl) =>
       for {
         content <- readFile(pomPath)
-        repoBase <- repoBaseForPom(pomPath, urlForCachePath(pomPath))
-        depMgmt <- collectAccumulatedDependencyManagement(pomPath, repoBase)
+        repoBase <- repoBaseForPom(pomPath, pomUrl)
+        depMgmt <- collectAccumulatedDependencyManagement(
+          pomPath,
+          repoBase,
+          root
+        )
         declared = parseDeclaredDeps(content)
         withVersion = declared.flatMap { (g, a, v) =>
           val resolved = if (v.isEmpty) depMgmt.get((g, a)) else Some(v)
@@ -982,7 +1072,14 @@ def collectEntriesNoRecurse(
         val jarEntry = ArtifactEntry(url, jarHash)
 
         findPomForJar(url).flatMap {
-          case None          => IO.pure(List(jarEntry))
+          case None =>
+            findIvyXmlForJarIn(url, cachePath).flatMap {
+              case None => IO.pure(List(jarEntry))
+              case Some((ivyUrl, ivyPath)) =>
+                sha256Base64(ivyPath).map(h =>
+                  List(jarEntry, ArtifactEntry(ivyUrl, h))
+                )
+            }
           case Some(pomPath) =>
             val pomUrl = {
               val direct = url.replaceFirst("\\.jar$", ".pom")
@@ -1004,50 +1101,88 @@ def collectEntriesNoRecurse(
     }
     .map(_.distinctBy(_.url).sortBy(_.url))
 
-def collectEntries(
-    artifacts: List[(Artifact, File)]
+/** General entry collector taking `(url, localFile)` pairs directly — used both
+  * by Coursier-fetched `collectEntries` and by sbt plugin reports whose jars
+  * are already sitting in the Coursier cache.
+  */
+def collectEntriesFromFiles(
+    artifacts: List[(String, Path)],
+    root: Path = cachePath,
+    keepDeclaredJars: Boolean = true
 )(using HashCache, Repos): IO[List[ArtifactEntry]] = {
-  val resolved: IO[(List[ArtifactEntry], List[Path])] =
-    artifacts.foldLeftM((List.empty[ArtifactEntry], List.empty[Path])) {
-      case ((entries, poms), (artifact, file)) =>
-        val url = artifact.getUrl
-        val artifactPath = Path.fromNioPath(file.toPath)
+  val resolved: IO[(List[ArtifactEntry], List[(Path, String)])] =
+    artifacts.foldLeftM(
+      (List.empty[ArtifactEntry], List.empty[(Path, String)])
+    ) { case ((entries, poms), (url, artifactPath)) =>
+      sha256Base64(artifactPath).flatMap { jarHash =>
+        val jarEntry = ArtifactEntry(url, jarHash)
 
-        sha256Base64(artifactPath).flatMap { jarHash =>
-          val jarEntry = ArtifactEntry(url, jarHash)
-
-          findPomForJar(url).flatMap {
-            case None          => IO.pure((jarEntry :: entries, poms))
-            case Some(pomPath) =>
-              val pomUrl = {
-                val direct = url.replaceFirst("\\.jar$", ".pom")
-                if (cachePathForUrl(direct).toString == pomPath.toString) direct
-                else urlForCachePath(pomPath)
-              }
-              sha256Base64(pomPath).flatMap { pomHash =>
-                for {
-                  repoBase <- repoBaseForPom(pomPath, pomUrl)
-                  parentEntries <- collectParentPoms(pomPath, repoBase)
-                  bomEntries <- collectImportedBoms(pomPath, repoBase)
-                } yield {
-                  val newEntries =
-                    jarEntry :: ArtifactEntry(
-                      pomUrl,
-                      pomHash
-                    ) :: parentEntries ++ bomEntries ++ entries
-                  (newEntries, pomPath :: poms)
+        findPomForJarIn(url, root).flatMap {
+          case None =>
+            findIvyXmlForJarIn(url, root).flatMap {
+              case None => IO.pure((jarEntry :: entries, poms))
+              case Some((ivyUrl, ivyPath)) =>
+                sha256Base64(ivyPath).map { ivyHash =>
+                  (
+                    jarEntry :: ArtifactEntry(ivyUrl, ivyHash) :: entries,
+                    poms
+                  )
                 }
+            }
+          case Some(pomPath) =>
+            val pomUrl = {
+              val direct = url.replaceFirst("\\.jar$", ".pom")
+              if (
+                cachePathForUrlIn(root, direct).toString == pomPath.toString ||
+                cachePathForUrl(direct).toString == pomPath.toString
+              ) direct
+              else
+                urlForCachePathIn(root, pomPath)
+                  .orElse(urlForCachePathIn(cachePath, pomPath))
+                  .getOrElse(urlForCachePath(pomPath))
+            }
+            sha256Base64(pomPath).flatMap { pomHash =>
+              for {
+                repoBase <- repoBaseForPom(pomPath, pomUrl)
+                parentEntries <- collectParentPoms(pomPath, repoBase, root)
+                bomEntries <- collectImportedBoms(
+                  pomPath,
+                  repoBase,
+                  root = root
+                )
+              } yield {
+                val newEntries =
+                  jarEntry :: ArtifactEntry(
+                    pomUrl,
+                    pomHash
+                  ) :: parentEntries ++ bomEntries ++ entries
+                (newEntries, (pomPath, pomUrl) :: poms)
               }
-          }
+            }
         }
+      }
     }
 
   for {
     (entries, pomPaths) <- resolved
     resolvedUrls = entries.map(_.url).toSet
-    declaredPoms <- collectDeclaredPoms(pomPaths, resolvedUrls)
-  } yield mergeWinnersAndDeclared(entries, declaredPoms)
+    declaredPoms <- collectDeclaredPoms(pomPaths, resolvedUrls, root)
+  } yield {
+    val declared =
+      if (keepDeclaredJars) declaredPoms
+      else declaredPoms.filterNot(isJarUrl)
+    mergeWinnersAndDeclared(entries, declared)
+  }
 }
+
+def collectEntries(
+    artifacts: List[(Artifact, File)]
+)(using HashCache, Repos): IO[List[ArtifactEntry]] =
+  collectEntriesFromFiles(
+    artifacts.map { (artifact, file) =>
+      (artifact.getUrl, Path.fromNioPath(file.toPath))
+    }
+  )
 
 def isJarUrl(e: ArtifactEntry): Boolean = e.url.endsWith(".jar")
 
@@ -1209,6 +1344,14 @@ case class LockSbtOptions(
       "Do not include Maven Central (or ivy2Local) in the Coursier resolution. All artifacts must be reachable from the --repository URLs."
     )
     noDefaultRepositories: Boolean = false,
+    @HelpMessage(
+      "An sbt key holding a Seq[ModuleID] that a plugin resolves at task time, outside the modules' `update` (e.g. 'Compile / smithy4sAllExternalDependencies'). Written as in build.sbt, without a project: it is read in every project that defines it, and its resolved artifacts are locked under `extraDependencies`. Repeatable. When omitted, the keys recorded in the existing lockfile are scanned again."
+    )
+    scanKey: List[String] = Nil,
+    @HelpMessage(
+      "Clear any scanKeys persisted in the existing lockfile instead of carrying them forward."
+    )
+    clearScanKeys: Boolean = false,
     @HelpMessage("Output lockfile path (default: scala.lock.json).")
     @Name("o")
     output: Option[String] = None
@@ -2972,7 +3115,10 @@ private val SbtManifestEnd = "##SCN_MANIFEST_END##"
   * through `collectEntries` and so captures the parent POMs, imported BOMs and
   * evicted-version POMs that offline resolution needs.
   */
-private val SbtManifestSbt: String =
+private def sbtManifestSbt(scanKeys: List[String]): String =
+  SbtManifestSbtBase + sbtScanKeysSbt(scanKeys)
+
+private val SbtManifestSbtBase: String =
   """@transient val scnManifest = taskKey[Unit]("scala-cli-nix build manifest")
     |val scnAllProjects = ScopeFilter(inAnyProject)
     |
@@ -3007,6 +3153,8 @@ private val SbtManifestSbt: String =
     |  def q(s: String): String =
     |    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
     |  def arr(items: Seq[String]): String = items.mkString("[", ",", "]")
+    |  def obj(entries: Seq[(String, String)]): String =
+    |    entries.map { case (k, v) => q(k) + ":" + v }.mkString("{", ",", "}")
     |  // sbt 1 hands back a java.io.File here; sbt 2 runs on virtual paths and
     |  // hands back an xsbti.VirtualFileRef whose toString is placeholder-based
     |  // ("${OUT}/jvm/scala-3.9.0/..."). `fileConverter` exists in both and maps
@@ -3016,6 +3164,7 @@ private val SbtManifestSbt: String =
     |    case f: java.io.File => f.toPath
     |    case other => scnConverter.toPath(other.asInstanceOf[xsbti.VirtualFileRef])
     |  }
+    |  val scnCsrCacheDir = realPath(csrCacheDirectory.value).toString
     |  // Paths are recorded relative to the build root, which is what the
     |  // sandbox sees as its source tree. Anything outside it (a symlinked
     |  // source dir, say) has no in-sandbox equivalent and is dropped.
@@ -3030,19 +3179,29 @@ private val SbtManifestSbt: String =
     |      (m.name == "scala-library" || m.name == "scala3-library" ||
     |       m.name == "scala-compiler" || m.name == "scala3-compiler" ||
     |       m.name == "scala-reflect")
-    |  // A dependency declared `% Test` carries configurations = Some("test")
-    |  // (or "test->..."). Everything else — None, compile, runtime, default,
-    |  // provided, optional — is treated as main scope: it must be in the
-    |  // cache for compilation either way, and for a standalone app there is
-    |  // no container to supply a `provided` jar at runtime.
-    |  def isTestScope(m: ModuleID): Boolean =
-    |    m.configurations.exists(_.toLowerCase.startsWith("test"))
-    |  def depJson(m: ModuleID, sv: String, sbv: String): String = {
-    |    val name = m.crossVersion match {
-    |      case _: CrossVersion.Binary => m.name + "_" + sbv
-    |      case _: CrossVersion.Full   => m.name + "_" + sv
-    |      case _                      => m.name
+    |  // Classify each `;`-separated configuration mapping on a ModuleID:
+    |  // standard main scopes stay together, `test*` goes into test scope, and
+    |  // custom configurations (e.g. `% Smithy4s`) are grouped separately so
+    |  // resolving them in `computeSbtLock` cannot evict a Compile dependency
+    |  // (or vice versa).
+    |  val mainScopes = Set(
+    |    "", "compile", "runtime", "default", "provided", "optional",
+    |    "compile-internal", "runtime-internal"
+    |  )
+    |  def depScopes(m: ModuleID): Seq[String] =
+    |    m.configurations match {
+    |      case None => Seq("compile")
+    |      case Some(cfg) =>
+    |        cfg.split(";").toSeq.map { seg =>
+    |          val arrow = seg.indexOf("->")
+    |          val left = if (arrow < 0) seg else seg.substring(0, arrow)
+    |          left.trim.toLowerCase
+    |        }.distinct
     |    }
+    |  def depJson(m: ModuleID, sv: String, sbv: String): String = {
+    |    val name = CrossVersion(m.crossVersion, sv, sbv)
+    |      .map(_(m.name))
+    |      .getOrElse(m.name)
     |    "{\"groupId\":" + q(m.organization) + ",\"artifactId\":" + q(name) +
     |      ",\"version\":" + q(m.revision) + "}"
     |  }
@@ -3051,8 +3210,23 @@ private val SbtManifestSbt: String =
     |    val sv = svs(i)
     |    val sbv = sbvs(i)
     |    val declared = libs(i).filterNot(isScalaStd).distinct
-    |    val mainDeps = declared.filterNot(isTestScope).map(m => depJson(m, sv, sbv))
-    |    val testDeps = declared.filter(isTestScope).map(m => depJson(m, sv, sbv))
+    |    val mainDeps = declared
+    |      .filter(m => depScopes(m).exists(mainScopes.contains))
+    |      .map(m => depJson(m, sv, sbv))
+    |    val testDeps = declared
+    |      .filter(m => depScopes(m).exists(_.startsWith("test")))
+    |      .map(m => depJson(m, sv, sbv))
+    |    val customByScope = declared
+    |      .flatMap { m =>
+    |        val j = depJson(m, sv, sbv)
+    |        depScopes(m)
+    |          .filterNot(s => mainScopes.contains(s) || s.startsWith("test"))
+    |          .map(s => (s, j))
+    |      }
+    |      .groupBy(_._1)
+    |      .toSeq
+    |      .sortBy(_._1)
+    |      .map { case (scope, pairs) => (scope, arr(pairs.map(_._2).distinct)) }
     |    val mainJson = mcs(i) match { case Some(m) => q(m); case None => "null" }
     |    val pkgBin = rel(pkgBins(i)).getOrElse("")
     |    "{\"id\":" + q(p.id) +
@@ -3063,6 +3237,7 @@ private val SbtManifestSbt: String =
     |      ",\"sources\":" + arr(relAll(mainSrcs(i)).map(q)) +
     |      ",\"resourceDirs\":" + arr(relAll(mainResDirs(i).filter(_.exists)).map(q)) +
     |      ",\"dependencies\":" + arr(mainDeps) +
+    |      ",\"customDependencies\":" + obj(customByScope) +
     |      ",\"testSources\":" + arr(relAll(testSrcs(i)).map(q)) +
     |      ",\"testResourceDirs\":" + arr(relAll(testResDirs(i).filter(_.exists)).map(q)) +
     |      ",\"testDependencies\":" + arr(testDeps) + "}"
@@ -3071,17 +3246,18 @@ private val SbtManifestSbt: String =
     |  // Plugins come from the meta-build's own resolution, reachable from
     |  // here via the loaded build's plugin data. `reload plugins` would be
     |  // the obvious route but sbt 2 removed that command, and this works on
-    |  // both. `allModules` is already the resolved closure, so the CLI pins
-    |  // each coordinate rather than re-resolving it.
-    |  val pluginModules = sbt.Project
+    |  // both. Report per-configuration modules together with their resolved
+    |  // artifact file paths so the CLI can lock the cached files directly
+    |  // (preserving custom plugin resolvers, Ivy layouts, classifiers and
+    |  // per-configuration versions) and fall back to per-configuration forced
+    |  // resolution only for artifacts outside the Coursier cache.
+    |  val pluginReport = sbt.Project
     |    .extract(state.value)
     |    .currentUnit
     |    .unit
     |    .plugins
     |    .pluginData
     |    .report
-    |    .toSeq
-    |    .flatMap(_.allModules)
     |  def attr(m: ModuleID, k: String): Option[String] =
     |    m.extraAttributes.get("e:" + k).orElse(m.extraAttributes.get(k))
     |  // sbt 1 reports a plugin under its *unsuffixed* name plus sbtVersion /
@@ -3091,7 +3267,7 @@ private val SbtManifestSbt: String =
     |  // no markers. Requiring *both* markers is what distinguishes the two,
     |  // and it also excludes unrelated artifacts that happen to carry other
     |  // extra attributes (scala3-sbt-bridge has info.* ones).
-    |  val pluginJson = pluginModules.map { m =>
+    |  def pluginDepJson(m: ModuleID): String = {
     |    val name = (attr(m, "scalaVersion"), attr(m, "sbtVersion")) match {
     |      case (Some(scalaBin), Some(sbtBin)) =>
     |        m.name + "_" + scalaBin + "_" + sbtBin
@@ -3099,16 +3275,33 @@ private val SbtManifestSbt: String =
     |    }
     |    "{\"groupId\":" + q(m.organization) + ",\"artifactId\":" + q(name) +
     |      ",\"version\":" + q(m.revision) + "}"
-    |  }.distinct
+    |  }
+    |  val pluginConfigsJson = pluginReport.toSeq
+    |    .flatMap(_.configurations)
+    |    .map { cfg =>
+    |      val mods = cfg.modules
+    |        .filterNot(_.evicted)
+    |        .map { mr =>
+    |          val files = mr.artifacts.map(a => q(realPath(a._2).toString)).distinct.sorted
+    |          "{\"dep\":" + pluginDepJson(mr.module) + ",\"files\":" + arr(files) + "}"
+    |        }
+    |        .distinct
+    |      arr(mods)
+    |    }
+    |    .filterNot(_ == "[]")
+    |    .distinct
     |  val bootFileJson = scnBootFiles.map { f =>
     |    q(scnBootDir.relativize(f.toPath).toString)
     |  }
+    |  val extraJson = scnExtraDependencies.value.distinct.sorted
     |  val payload =
     |    "{\"bootFiles\":" + arr(bootFileJson) +
+    |      ",\"extraDependencies\":" + arr(extraJson) +
     |      ",\"bootDirectory\":" + q(scnBootDir.toString) +
+    |      ",\"coursierCache\":" + q(scnCsrCacheDir) +
     |      ",\"sbtVersion\":" + q(sbtVer) +
     |      ",\"scalaBootVersion\":" + q(scalaBootVersion) +
-    |      ",\"plugins\":" + arr(pluginJson) +
+    |      ",\"pluginConfigs\":" + arr(pluginConfigsJson) +
     |      ",\"modules\":" + arr(moduleJson) + "}"
     |  println("##SCN_MANIFEST_BEGIN##")
     |  println(payload)
@@ -3116,10 +3309,72 @@ private val SbtManifestSbt: String =
     |}
     |""".stripMargin
 
+/** The `--scan-key` half of `scn-manifest.sbt`: `scnExtraDependencies`, the
+  * coordinates every scanned key holds, in every project that defines it.
+  *
+  * A scanned key is one whose value is a `Seq[ModuleID]` that something
+  * resolves *outside* the project's `update` — typically a plugin task that
+  * builds a synthetic module and runs `dependencyResolution` on it at task
+  * time (smithy4s' `Compile / smithy4sAllExternalDependencies`). The module
+  * locks never see those artifacts, so the sandbox has to be told about them.
+  *
+  * Each key is spliced in verbatim as a Scala expression, so it is written the
+  * way `build.sbt` would write it (`Compile / smithy4sAllExternalDependencies`)
+  * and plugin `autoImport`s are in scope. It is read in each project that
+  * defines it (`getOpt`; a `ScopeFilter` with `.all` fails on an undefined
+  * key rather than skipping it), so one key may name something only some
+  * projects have. Per project rather than via `scnAllProjects` also because a
+  * cross-versioned coordinate needs that project's own Scala version for its
+  * suffix.
+  */
+private def sbtScanKeysSbt(scanKeys: List[String]): String = {
+  val body =
+    if (scanKeys.isEmpty) "Seq.empty[String]"
+    else {
+      val perKey = scanKeys
+        .map { k =>
+          s"""      { val k = ref / ($k)
+             |        if (scnExtracted.getOpt(k).isEmpty) Nil
+             |        else List(Def.task { scnDepsJson(k.value, (ref / scalaVersion).value, (ref / scalaBinaryVersion).value) }) }""".stripMargin
+        }
+        .mkString(",\n")
+      s"""Def.taskDyn {
+         |    val scnExtracted = Project.extract(state.value)
+         |    loadedBuild.value.allProjectRefs.map(_._1).flatMap { ref =>
+         |      List(
+         |$perKey
+         |      ).flatten
+         |    }.join.map(_.flatten)
+         |  }.value""".stripMargin
+    }
+  // Raw (non-interpolated) literal: `s"..."` would process the backslash
+  // escapes the generated JSON quoting relies on.
+  """
+     |@transient val scnExtraDependencies = taskKey[Seq[String]]("scala-cli-nix --scan-key coordinates")
+     |
+     |def scnDepsJson(ms: Seq[ModuleID], sv: String, sbv: String): Seq[String] =
+     |  ms.map { m =>
+     |    def q(s: String): String =
+     |      "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+     |    val name = CrossVersion(m.crossVersion, sv, sbv)
+     |      .map(_(m.name))
+     |      .getOrElse(m.name)
+     |    "{\"groupId\":" + q(m.organization) + ",\"artifactId\":" + q(name) +
+     |      ",\"version\":" + q(m.revision) + "}"
+     |  }
+     |
+     |scnExtraDependencies := """.stripMargin + body + "\n"
+}
+
 case class SbtManifestDep(groupId: String, artifactId: String, version: String)
     derives Decoder {
   def toDependency: Dependency = Dependency.of(groupId, artifactId, version)
 }
+
+case class SbtPluginModule(
+    dep: SbtManifestDep,
+    files: List[String]
+) derives Decoder
 
 case class SbtManifestModule(
     id: String,
@@ -3130,19 +3385,128 @@ case class SbtManifestModule(
     sources: List[String],
     resourceDirs: List[String],
     dependencies: List[SbtManifestDep],
+    customDependencies: Map[String, List[SbtManifestDep]],
     testSources: List[String],
     testResourceDirs: List[String],
     testDependencies: List[SbtManifestDep]
-) derives Decoder
+)
+
+object SbtManifestModule {
+  given Decoder[SbtManifestModule] = Decoder.instance { c =>
+    for {
+      id <- c.get[String]("id")
+      scalaVersion <- c.get[String]("scalaVersion")
+      mainClass <- c.get[Option[String]]("mainClass")
+      packageBin <- c.get[String]("packageBin")
+      dependsOn <- c.get[List[String]]("dependsOn")
+      sources <- c.get[List[String]]("sources")
+      resourceDirs <- c.get[List[String]]("resourceDirs")
+      dependencies <- c.get[List[SbtManifestDep]]("dependencies")
+      customDependencies <- c
+        .getOrElse[Map[String, List[SbtManifestDep]]]("customDependencies")(
+          Map.empty
+        )
+      testSources <- c.get[List[String]]("testSources")
+      testResourceDirs <- c.get[List[String]]("testResourceDirs")
+      testDependencies <- c.get[List[SbtManifestDep]]("testDependencies")
+    } yield SbtManifestModule(
+      id,
+      scalaVersion,
+      mainClass,
+      packageBin,
+      dependsOn,
+      sources,
+      resourceDirs,
+      dependencies,
+      customDependencies,
+      testSources,
+      testResourceDirs,
+      testDependencies
+    )
+  }
+}
 
 case class SbtManifest(
     sbtVersion: String,
     scalaBootVersion: String,
     bootDirectory: String,
+    coursierCache: Option[String],
     bootFiles: List[String],
-    plugins: List[SbtManifestDep],
-    modules: List[SbtManifestModule]
+    pluginConfigs: List[List[SbtPluginModule]],
+    modules: List[SbtManifestModule],
+    extraDependencies: List[SbtManifestDep]
 ) derives Decoder
+
+/** Decide which `--scan-key` expressions `lock-sbt` should evaluate:
+  * - `--clear-scan-keys` resets persisted keys to empty (cannot be combined
+  *   with `--scan-key`).
+  * - Passing one or more `--scan-key` replaces persisted keys.
+  * - Omitting both carries forward the keys recorded in the existing lockfile.
+  */
+def resolveScanKeys(
+    cliKeys: List[String],
+    clear: Boolean,
+    persistedKeys: List[String]
+): Either[String, List[String]] =
+  if (clear && cliKeys.nonEmpty)
+    Left("Cannot pass both --scan-key and --clear-scan-keys.")
+  else if (clear) Right(Nil)
+  else if (cliKeys.nonEmpty) Right(cliKeys.distinct)
+  else Right(persistedKeys)
+
+/** Partition meta-build plugin configurations into:
+  * 1. `(url, localPath)` pairs for artifacts already present under one of
+  *    `cacheRoots` (`http://` / `https://` Coursier cache entries), which can
+  *    be locked directly without re-resolving.
+  * 2. Deduplicated `(uncoveredDeps, forcedConfigDeps)` pairs for configurations
+  *    that contain at least one module needing fallback Coursier resolution
+  *    (because it has no artifact files, e.g. a POM-only aggregator, or has a
+  *    non-boot file outside the Coursier cache). Passing only `uncoveredDeps`
+  *    as roots while forcing `forcedConfigDeps` avoids re-fetching cached
+  *    plugins (which may come from custom resolvers in `project/plugins.sbt`).
+  *
+  * Files inside `bootDir` are ignored (they are already covered by the locked
+  * sbt toolchain).
+  */
+def partitionPluginConfigs(
+    configs: List[List[SbtPluginModule]],
+    cacheRoots: List[Path],
+    bootDir: Option[Path]
+): (
+    List[(String, Path)],
+    List[(List[SbtManifestDep], List[SbtManifestDep])]
+) = {
+  val bootPrefix = bootDir.map(_.toString.stripSuffix("/") + "/")
+  def isBootFile(p: String): Boolean = bootPrefix.exists(p.startsWith)
+  def mapCached(p: String): Option[(String, Path)] = {
+    val path = Path(p)
+    cacheRoots.collectFirst(Function.unlift { root =>
+      urlForCachePathIn(root, path).map(url => (url, path))
+    })
+  }
+
+  val (directNested, fallbackNested) = configs.map { cfg =>
+    val perMod = cfg.map { pm =>
+      val nonBoot = pm.files.filterNot(isBootFile)
+      val mapped = nonBoot.flatMap(mapCached)
+      val fullyCovered =
+        if (pm.files.isEmpty) false
+        else mapped.size == nonBoot.size
+      (pm.dep, mapped, !fullyCovered)
+    }
+    val direct = perMod.flatMap(_._2)
+    val uncovered = perMod.collect { case (dep, _, true) => dep }.distinct
+    val fallback =
+      if (uncovered.nonEmpty) List((uncovered, cfg.map(_.dep).distinct))
+      else Nil
+    (direct, fallback)
+  }.unzip
+
+  (
+    directNested.flatten.distinctBy(_._1),
+    fallbackNested.flatten.distinct
+  )
+}
 
 /** Transitive closure of the sbt projects `id` depends on, excluding `id`
   * itself. `direct` maps each project id to its immediate `dependsOn` ids.
@@ -3202,7 +3566,10 @@ private def extractSentinel(
   * only works on sbt 1 — sbt 2 removed those commands and rejects the command
   * line with "Expected end of input".
   */
-private def runSbtManifest(projectDir: Path): IO[SbtManifest] = {
+private def runSbtManifest(
+    projectDir: Path,
+    scanKeys: List[String]
+): IO[SbtManifest] = {
   val manifestSbt = projectDir / "scn-manifest.sbt"
   val runSbt =
     ProcessBuilder(
@@ -3233,7 +3600,7 @@ private def runSbtManifest(projectDir: Path): IO[SbtManifest] = {
           }
         }
       }
-  (writeFile(manifestSbt, SbtManifestSbt) *> runSbt)
+  (writeFile(manifestSbt, sbtManifestSbt(scanKeys)) *> runSbt)
     .guarantee(Files[IO].deleteIfExists(manifestSbt).void)
     .flatMap { out =>
       extractSentinel(out, SbtManifestBegin, SbtManifestEnd, "manifest")
@@ -3307,7 +3674,8 @@ private def resolveAndHash(
   else fetchArtifacts(deps*).flatMap(collectEntries).map(sortedEntries)
 
 def computeSbtLock(
-    manifest: SbtManifest
+    manifest: SbtManifest,
+    scanKeys: List[String]
 )(using HashCache, Repos): IO[String] = {
   val directDeps =
     manifest.modules.map(m => m.id -> m.dependsOn).toMap
@@ -3341,11 +3709,19 @@ def computeSbtLock(
     // --- Per-module dependency resolution ---
     // Each module resolves on its own: two modules can legitimately land on
     // different winners for the same library, and each needs its own winner in
-    // the cache for sbt's offline update to succeed.
+    // the cache for sbt's offline update to succeed. Custom configurations
+    // (e.g. `% Smithy4s`) resolve in separate passes so they cannot evict a
+    // Compile dependency (or vice versa), then merge into the cache-only
+    // `libraryDependencies` list.
     moduleLocks <- manifest.modules.traverse { m =>
       for {
         _ <- step(s"Resolving dependencies for ${m.id}...")
         mainEntries <- resolveAndHash(m.dependencies.map(_.toDependency))
+        customEntries <- m.customDependencies.toList
+          .sortBy(_._1)
+          .flatTraverse { case (_, deps) =>
+            resolveAndHash(deps.map(_.toDependency))
+          }
         // The test scope compiles against the main scope too, so its cache
         // needs both resolutions.
         testEntries <- resolveAndHash(
@@ -3363,32 +3739,66 @@ def computeSbtLock(
         mainClass = m.mainClass,
         packageBin = m.packageBin,
         internalDependencies = transitiveInternalDeps(directDeps, m.id),
-        libraryDependencies = mainEntries,
+        libraryDependencies = sortedEntries(mainEntries ++ customEntries),
         test = testLock
       )
     }
 
     // --- sbt plugins (meta-build) ---
+    // Lock resolved plugin jars directly from sbt's `pluginData.report`
+    // (`ModuleReport.artifacts`) whenever they live under the Coursier cache:
+    // this matches sbt's exact artifacts across all meta-build configurations
+    // without redundant fetches, and preserves custom plugin resolvers, Ivy
+    // layouts, classifiers, and per-configuration versions. Fall back to
+    // per-configuration forced Coursier passes only for configurations that
+    // contain uncached or POM-only modules.
+    pluginModuleCount = manifest.pluginConfigs.flatten.map(_.dep).distinct.size
     _ <- info(
-      s"Meta-build (plugin) modules: ${C.bold}${manifest.plugins.size}${C.reset}"
+      s"Meta-build (plugin) modules: ${C.bold}$pluginModuleCount${C.reset}"
     )
     pluginEntries <- {
-      if (manifest.plugins.isEmpty) IO.pure(List.empty[ArtifactEntry])
+      if (manifest.pluginConfigs.isEmpty) IO.pure(List.empty[ArtifactEntry])
       else
-        step("Resolving sbt plugins...") *> {
-          // `manifest.plugins` is sbt's *already resolved* meta-build closure,
-          // so every version in it is one sbt will ask for offline. Forcing
-          // each (group, artifact) to that exact version reproduces sbt's
-          // resolution in a single Coursier pass; letting Coursier reconcile
-          // freely could evict a version sbt still wants and leave its JAR out
-          // of the cache.
-          val forced = manifest.plugins.map(d =>
-            (d.groupId, d.artifactId, d.version)
+        step("Locking sbt plugins...") *> {
+          val sbtCacheRoot = manifest.coursierCache.map(Path(_))
+          val cacheRoots = (sbtCacheRoot.toList :+ cachePath).distinct
+          val primaryRoot = sbtCacheRoot.getOrElse(cachePath)
+          val (directFiles, fallbackConfigs) = partitionPluginConfigs(
+            manifest.pluginConfigs,
+            cacheRoots,
+            Some(Path(manifest.bootDirectory))
           )
-          fetchArtifactsForced(forced, manifest.plugins.map(_.toDependency)*)
-            .flatMap(collectEntries)
-            .map(sortedEntries)
+          for {
+            directEntries <-
+              if (directFiles.isEmpty) IO.pure(Nil)
+              else
+                collectEntriesFromFiles(
+                  directFiles,
+                  primaryRoot,
+                  keepDeclaredJars = false
+                )
+            fallbackEntries <-
+              if (fallbackConfigs.isEmpty) IO.pure(Nil)
+              else
+                fallbackConfigs
+                  .flatTraverse { case (uncovered, cfgDeps) =>
+                    val forced =
+                      cfgDeps.map(d => (d.groupId, d.artifactId, d.version))
+                    fetchArtifactsForced(forced, uncovered.map(_.toDependency)*)
+                  }
+                  .map(_.distinctBy(_._1.getUrl))
+                  .flatMap(collectEntries)
+          } yield sortedEntries(directEntries ++ fallbackEntries)
         }
+    }
+
+    // --- --scan-key coordinates: resolved by a plugin at task time ---
+    extraEntries <- {
+      if (manifest.extraDependencies.isEmpty) IO.pure(List.empty[ArtifactEntry])
+      else
+        step(
+          s"Resolving scanned keys (${scanKeys.mkString(", ")}): ${manifest.extraDependencies.distinct.size} coordinates..."
+        ) *> resolveAndHash(manifest.extraDependencies.distinct.map(_.toDependency))
     }
 
     // --- sbt launcher JAR, exec'd directly inside the sandbox ---
@@ -3470,6 +3880,8 @@ def computeSbtLock(
       resourceDirs = manifest.modules.flatMap(_.resourceDirs).distinct.sorted,
       modules = moduleLocks.toMap,
       pluginDependencies = pluginEntries,
+      scanKeys = scanKeys,
+      extraDependencies = extraEntries,
       sbt = SbtToolchainLock(
         sbtVersion = manifest.sbtVersion,
         scalaBootVersion = manifest.scalaBootVersion,
@@ -3487,20 +3899,41 @@ def lockSbt(opts: LockSbtOptions): IO[ExitCode] = withHashCache {
   given Repos = Repos(opts.repository.distinct, opts.noDefaultRepositories)
   for {
     cwd <- Files[IO].currentWorkingDirectory
-    _ <- step("Reading the sbt build...")
-    manifest <- runSbtManifest(cwd)
-    content <- computeSbtLock(manifest)
-    lockfilePath = cwd / opts.output.getOrElse("scala.lock.json")
+    lockfilePath = opts.output match {
+      case Some(out) =>
+        val p = Path(out)
+        if (p.isAbsolute) p else cwd / p
+      case None => cwd / "scala.lock.json"
+    }
     existing <- Files[IO]
       .exists(lockfilePath)
       .ifM(readFile(lockfilePath), IO.pure(""))
-    _ <-
-      if (existing == content) info("Lock is up to date.")
-      else
-        step("Writing lockfile...") *>
-          writeFile(lockfilePath, content) *>
-          success(s"Wrote ${C.bold}${lockfilePath.fileName}${C.reset}")
-  } yield ExitCode.Success
+    persistedScanKeys = parseJson(existing).toOption
+      .flatMap(_.hcursor.get[List[String]]("scanKeys").toOption)
+      .getOrElse(Nil)
+    code <- resolveScanKeys(
+      opts.scanKey,
+      opts.clearScanKeys,
+      persistedScanKeys
+    ) match {
+      case Left(msg) => error(msg).as(ExitCode.Error)
+      case Right(scanKeys) =>
+        for {
+          _ <- info(
+            s"Scanning keys: ${C.bold}${scanKeys.mkString(", ")}${C.reset}"
+          ).whenA(scanKeys.nonEmpty)
+          _ <- step("Reading the sbt build...")
+          manifest <- runSbtManifest(cwd, scanKeys)
+          content <- computeSbtLock(manifest, scanKeys)
+          _ <-
+            if (existing == content) info("Lock is up to date.")
+            else
+              step("Writing lockfile...") *>
+                writeFile(lockfilePath, content) *>
+                success(s"Wrote ${C.bold}${lockfilePath.fileName}${C.reset}")
+        } yield ExitCode.Success
+    }
+  } yield code
 }
 
 // --- Main ---

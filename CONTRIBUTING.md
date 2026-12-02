@@ -340,6 +340,8 @@ JVM resolves `user.home` from the OS user database (macOS) or `/etc/passwd` (Lin
 
 ### `scala-cli-nix lock-sbt` (sbt path)
 
+> See also [ADR 0001: Offline sbt Support](docs/adr/0001-sbt-support.md) for the consolidated architecture decisions and rationale behind the sbt path.
+
 A third lockfile shape, `kind = "sbt"`, for projects built by sbt rather than scala-cli. The split from the other two paths is fundamental: we don't drive the compiler ourselves, we run **real sbt inside the Nix sandbox**. Reimplementing an sbt build definition isn't tractable, so instead the lock phase captures a complete, offline sbt installation and the build phase hands it to the project's own sbt version.
 
 #### Lock phase
@@ -356,14 +358,14 @@ Notable details of what the manifest reports:
 - `Compile / packageBin / artifactPath`, relative to the build root. It's a *setting*, so reading it is free, and it names each module's jar exactly — which is what makes multi-module work, since several jars can be collected without ambiguity.
 - `Compile / mainClass` is a *task* that compiles the project. Locking an sbt project therefore builds it once, at lock time, where there's still a network.
 - Each project's `dependencies` (its `dependsOn` ids). The CLI turns these into a transitive closure per module (`transitiveInternalDeps`).
-- `libraryDependencies` split by configuration: `% Test` (configurations starting with `test`) goes to the module's test scope, everything else — `None`, compile, runtime, default, provided, optional — to its main scope. Provided/optional deps land on the runtime classpath as a result; for a standalone app there's no container to supply them.
+- `libraryDependencies` split by configuration: standard main scopes (`None`, `compile`, `runtime`, `default`, `provided`, `optional`) go to main scope, `% Test` (`test*`) goes to test scope, and custom configurations (e.g. `% Smithy4s`) are grouped separately under `customDependencies` and resolved in their own Coursier passes so they cannot evict `Compile` winners (or vice versa). Cross-versioning uses sbt's own `CrossVersion(m.crossVersion, sv, sbv)` so `for3Use2_13`, `binaryWith`, `constant`, etc. resolve accurately.
 - Paths outside the build root are dropped: they have no in-sandbox equivalent.
 
 sbt synthesizes an aggregate root project for builds whose `build.sbt` doesn't define one. It appears in the lockfile like any other module, with no sources and no main class.
 
-The CLI then resolves, per module, the main scope and (main ∪ test) scope separately — two modules can legitimately land on different winners for the same library, and each needs its own winner in cache. On top of that it resolves the sbt-side artifacts described under "Toolchain" below.
+The CLI then resolves, per module, the main scope, each custom configuration separately (merged into `libraryDependencies` for the offline cache), and (main ∪ test) scope separately — two modules can legitimately land on different winners for the same library, and each needs its own winner in cache. On top of that it resolves `--scan-key` coordinates (saved under `scanKeys` / `extraDependencies`, resettable with `--clear-scan-keys`) and the sbt-side artifacts described under "Toolchain" below.
 
-**Plugins.** Read from the same task, out of the loaded build's plugin data (`Project.extract(state).currentUnit.unit.plugins.pluginData.report`), rather than by running a task inside the meta-build — `reload plugins` would be the idiomatic route but sbt 2 removed it. `allModules` is already sbt's resolved meta-build closure, so the CLI pins every (group, artifact) to the version reported there and reproduces that resolution in one Coursier pass; letting Coursier reconcile freely could evict a version sbt still wants. Artifact naming differs between sbt generations — see "sbt 1 vs sbt 2". The meta-build's *non*-plugin dependencies (its own Scala compiler, compiler bridge, scala-xml, jline) need no separate locking: they all fall out of the `org.scala-sbt:sbt:<version>` resolution already captured in `bootCoursierCache`.
+**Plugins.** Read from the same task, out of the loaded build's plugin data (`Project.extract(state).currentUnit.unit.plugins.pluginData.report`), rather than by running a task inside the meta-build — `reload plugins` would be the idiomatic route but sbt 2 removed it. The manifest reports each configuration's non-evicted `ModuleReport`s together with their resolved artifact file paths (`ModuleReport.artifacts`) and sbt's `csrCacheDirectory`. Any jar already under the Coursier cache is mapped back to its exact `http(s)://` URL via `urlForCachePathIn` and passed straight into `collectEntriesFromFiles` (which collects sibling `.pom` or Ivy `ivys/ivy.xml`, parent POMs, imported BOMs, and declared/evicted POMs) — zero extra Coursier fetches, exact fidelity across multi-configuration version differences (e.g. `io.get-coursier:interface` in `compile` vs `zinc-tool`), and support for custom plugin `resolvers` and Ivy layouts. Configurations with POM-only or uncached modules fall back to per-configuration forced Coursier resolution for just the uncovered roots. Artifact naming differs between sbt generations — see "sbt 1 vs sbt 2". The meta-build's *non*-plugin dependencies (its own Scala compiler, compiler bridge, scala-xml, jline) need no separate locking: they all fall out of the `org.scala-sbt:sbt:<version>` resolution already captured in `bootCoursierCache`.
 
 #### Lockfile format (`kind = "sbt"`)
 
@@ -388,6 +390,8 @@ The CLI then resolves, per module, the main scope and (main ∪ test) scope sepa
     }
   },
   "pluginDependencies": [ { "url": "...", "sha256": "..." } ],
+  "scanKeys": [],
+  "extraDependencies": [],
   "sbt": {
     "sbtVersion": "1.10.7",
     "scalaBootVersion": "2.12.20",
@@ -407,6 +411,7 @@ Field notes:
 - `sources` / `resourceDirs` are the **union** across modules' main scopes, because sbt loads and may compile the whole build even when asked for one module. Test sources stay per-module under `modules.<id>.test`.
 - `internalDependencies` is the *transitive* closure of `dependsOn`, excluding the module itself, sorted for determinism (sbt works out the real build order).
 - `pluginDependencies` is project-specific, so it sits at the top level rather than in `sbt`, where it would break toolchain sharing.
+- `scanKeys` / `extraDependencies` record `--scan-key` expressions (persisted across relocks unless replaced or cleared with `--clear-scan-keys`) and their resolved artifacts (cache-only, never on a runtime classpath).
 - No `exportHash`: there's no `scala-cli export --json` to hash. Staleness detection on this path is just "re-run `scn lock-sbt` and diff".
 
 #### Toolchain (`mkSbtToolchain`)
@@ -422,10 +427,10 @@ The project's own dependencies and plugins are layered on top of `COURSIER_CACHE
 
 #### Build phase (`buildSbtApp`)
 
-1. **Source filter** (`prepareSbtSources`): every root-level `*.sbt`, the whole `project/` tree, the locked sources, and the resource directories. `target/` dirs are dropped — they're the sandbox's to create, and a stale local one would both poison the derivation hash and let sbt mistake prebuilt classes for fresh ones.
-2. **Setup** (`mkSbtEnvSetup`): `cp -rs` the toolchain's boot dir and Coursier cache into writable tmpdirs (sbt writes into both — compiled compiler bridge, internal lockfiles — so the FOD paths can't be used in place; `-rs` symlinks back into the store, so this costs directory entries, not artifact copies), then layer the dependency and plugin caches on top. `HOME` is redirected because the sandbox's is `/homeless-shelter` or `/var/empty`.
-3. **Build**: `java <opts> -jar <locked sbt-launch.jar> <id>/package ... < /dev/null`, one `<id>/package` per module in the build closure.
-4. **Install**: each closure module's `packageBin` is copied to `$out/share/<pname>/<id>.jar`, and `makeWrapper` writes `$out/bin/<pname>` running `java -cp <main-scope jars>:<module jars> <mainClass>`.
+1. **Source filter** (`prepareSbtSources`): every root-level `*.sbt`, the whole `project/` tree, the locked sources, the resource directories, and any `extraSourceDirs` passed to `buildSbtApp` / `buildSbtApps` (for codegen inputs like `.smithy` or `.proto`). `target/` dirs are dropped — they're the sandbox's to create, and a stale local one would both poison the derivation hash and let sbt mistake prebuilt classes for fresh ones.
+2. **Setup** (`mkSbtEnvSetup`): `cp -rs` the toolchain's boot dir and Coursier cache into writable tmpdirs (sbt writes into both — compiled compiler bridge, internal lockfiles — so the FOD paths can't be used in place; `-rs` symlinks back into the store, so this costs directory entries, not artifact copies), then layer the dependency, plugin, and `extraDependencies` caches on top. `HOME` is redirected because the sandbox's is `/homeless-shelter` or `/var/empty`.
+3. **Build**: injects a throwaway `scn-classpath.sbt` defining `@transient val scnRuntimeClasspath` (`Global /`) and runs `java <opts> -jar <locked sbt-launch.jar> <id>/package ... scnRuntimeClasspath < /dev/null`, packaging every closure module and writing `LocalProject("<module>") / Runtime / fullClasspath` to `$SCN_CLASSPATH_OUT`.
+4. **Install**: each closure module's `packageBin` is copied to `$out/share/<pname>/<id>.jar`. Each existing entry in `$SCN_CLASSPATH_OUT` is resolved via `realpath`: entries pointing into `/nix/store` go onto the runtime classpath in sbt's exact order (so eviction, `excludeDependencies`, and `dependencyOverrides` apply, and Nix's runtime closure contains only actual runtime jars); non-store `.jar` files outside the closure's `packageBin`s (e.g. unmanaged `lib/*.jar`) are copied into `$out/share/<pname>/unmanaged/`. `makeWrapper` writes `$out/bin/<pname>` running `java -cp <module jars>:<sbt runtime jars> <mainClass>`.
 
 `buildSbtApp` takes `module` to select the sbt project; it may be omitted only when the lockfile has one module. `buildSbtApps` returns an attrset of every module that has a main class — library modules and sbt's synthesized aggregate root are skipped, since emitting entries that throw on evaluation would break `nix flake check` for the whole flake.
 

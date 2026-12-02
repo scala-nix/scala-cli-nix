@@ -963,3 +963,225 @@ class TransitiveInternalDepsTests extends munit.FunSuite {
     )
   }
 }
+
+class UrlForCachePathInTests extends munit.FunSuite {
+  private val root = fs2.io.file.Path("/home/user/.cache/coursier/v1")
+
+  test("maps https cache path back to URL and decodes %2B") {
+    val file =
+      root / "https/repo1.maven.org/maven2/org/example/foo/1.0%2B1/foo-1.0%2B1.jar"
+    assertEquals(
+      urlForCachePathIn(root, file),
+      Some(
+        "https://repo1.maven.org/maven2/org/example/foo/1.0+1/foo-1.0+1.jar"
+      )
+    )
+  }
+
+  test("maps http cache path back to URL") {
+    val file = root / "http/internal.repo/maven/g/a/1.0/a-1.0.jar"
+    assertEquals(
+      urlForCachePathIn(root, file),
+      Some("http://internal.repo/maven/g/a/1.0/a-1.0.jar")
+    )
+  }
+
+  test("returns None for paths outside the cache root") {
+    val outside = fs2.io.file.Path("/home/user/.ivy2/local/g/a/1.0/a.jar")
+    assertEquals(urlForCachePathIn(root, outside), None)
+  }
+
+  test("returns None for non-http(s) protocol directories like file") {
+    val local = root / "file/tmp/repo/g/a/1.0/a-1.0.jar"
+    assertEquals(urlForCachePathIn(root, local), None)
+  }
+}
+
+class IvyXmlUrlForJarTests extends munit.FunSuite {
+  test("derives sibling ivys/ivy.xml for Ivy-layout plugin jar") {
+    val jar =
+      "https://repo.scala-sbt.org/scalasbt/sbt-plugin-releases/com.eed3si9n/sbt-buildinfo/scala_2.12/sbt_1.0/0.13.1/jars/sbt-buildinfo.jar"
+    assertEquals(
+      ivyXmlUrlForJar(jar),
+      Some(
+        "https://repo.scala-sbt.org/scalasbt/sbt-plugin-releases/com.eed3si9n/sbt-buildinfo/scala_2.12/sbt_1.0/0.13.1/ivys/ivy.xml"
+      )
+    )
+  }
+
+  test("returns None for Maven-layout jar") {
+    val jar =
+      "https://repo1.maven.org/maven2/org/example/foo/1.0/foo-1.0.jar"
+    assertEquals(ivyXmlUrlForJar(jar), None)
+  }
+
+  test("returns None for non-jar URL") {
+    val pom =
+      "https://repo.scala-sbt.org/scalasbt/sbt-plugin-releases/g/a/1.0/jars/a.pom"
+    assertEquals(ivyXmlUrlForJar(pom), None)
+  }
+}
+
+class ResolveScanKeysTests extends munit.FunSuite {
+  test("carries forward persisted keys when CLI flags are omitted") {
+    assertEquals(
+      resolveScanKeys(Nil, clear = false, List("Compile / foo")),
+      Right(List("Compile / foo"))
+    )
+  }
+
+  test("replaces persisted keys and deduplicates when --scan-key is passed") {
+    assertEquals(
+      resolveScanKeys(
+        List("Compile / a", "Compile / b", "Compile / a"),
+        clear = false,
+        List("Compile / old")
+      ),
+      Right(List("Compile / a", "Compile / b"))
+    )
+  }
+
+  test("--clear-scan-keys resets persisted keys to empty") {
+    assertEquals(
+      resolveScanKeys(Nil, clear = true, List("Compile / old")),
+      Right(Nil)
+    )
+  }
+
+  test("rejects combining --scan-key and --clear-scan-keys") {
+    assert(
+      resolveScanKeys(List("Compile / a"), clear = true, Nil).isLeft
+    )
+  }
+}
+
+class PartitionPluginConfigsTests extends munit.FunSuite {
+  private val root = fs2.io.file.Path("/cache/coursier/v1")
+  private val boot = fs2.io.file.Path("/home/user/.sbt/boot")
+
+  test("locks multi-version plugin jars across configs directly without fallback") {
+    val ifaceNew = SbtManifestDep("io.get-coursier", "interface", "1.0.30")
+    val ifaceOld = SbtManifestDep("io.get-coursier", "interface", "1.0.29-M4")
+    val fNew =
+      "/cache/coursier/v1/https/repo1.maven.org/maven2/io/get-coursier/interface/1.0.30/interface-1.0.30.jar"
+    val fOld =
+      "/cache/coursier/v1/https/repo1.maven.org/maven2/io/get-coursier/interface/1.0.29-M4/interface-1.0.29-M4.jar"
+
+    val (direct, fallback) = partitionPluginConfigs(
+      configs = List(
+        List(SbtPluginModule(ifaceNew, List(fNew))),
+        List(SbtPluginModule(ifaceOld, List(fOld)))
+      ),
+      cacheRoots = List(root),
+      bootDir = Some(boot)
+    )
+    assertEquals(
+      direct.map(_._1),
+      List(
+        "https://repo1.maven.org/maven2/io/get-coursier/interface/1.0.30/interface-1.0.30.jar",
+        "https://repo1.maven.org/maven2/io/get-coursier/interface/1.0.29-M4/interface-1.0.29-M4.jar"
+      )
+    )
+    assertEquals(fallback, Nil)
+  }
+
+  test("ignores boot directory jars without triggering fallback") {
+    val sbtDep = SbtManifestDep("org.scala-sbt", "sbt", "1.10.7")
+    val (direct, fallback) = partitionPluginConfigs(
+      configs = List(
+        List(
+          SbtPluginModule(
+            sbtDep,
+            List("/home/user/.sbt/boot/scala-2.12.20/lib/scala-library.jar")
+          )
+        )
+      ),
+      cacheRoots = List(root),
+      bootDir = Some(boot)
+    )
+    assertEquals(direct, Nil)
+    assertEquals(fallback, Nil)
+  }
+
+  test("only puts uncovered/POM-only modules into fallback roots while forcing full config") {
+    val customPlugin = SbtManifestDep("com.corp", "custom-plugin_2.12_1.0", "1.0")
+    val pomOnly = SbtManifestDep("org.example", "bom-agg", "2.0")
+    val customJar =
+      "/cache/coursier/v1/https/artifactory.corp/maven/com/corp/custom-plugin_2.12_1.0/1.0/custom-plugin_2.12_1.0-1.0.jar"
+
+    val (direct, fallback) = partitionPluginConfigs(
+      configs = List(
+        List(
+          SbtPluginModule(customPlugin, List(customJar)),
+          SbtPluginModule(pomOnly, Nil)
+        )
+      ),
+      cacheRoots = List(root),
+      bootDir = Some(boot)
+    )
+    assertEquals(
+      direct.map(_._1),
+      List(
+        "https://artifactory.corp/maven/com/corp/custom-plugin_2.12_1.0/1.0/custom-plugin_2.12_1.0-1.0.jar"
+      )
+    )
+    assertEquals(
+      fallback,
+      List((List(pomOnly), List(customPlugin, pomOnly)))
+    )
+  }
+}
+
+class SbtManifestModuleDecoderTests extends munit.FunSuite {
+  test("decodes customDependencies when present") {
+    val json =
+      """{
+        |  "id": "lsp",
+        |  "scalaVersion": "3.9.0",
+        |  "mainClass": null,
+        |  "packageBin": "lsp/target/lsp.jar",
+        |  "dependsOn": [],
+        |  "sources": [],
+        |  "resourceDirs": [],
+        |  "dependencies": [],
+        |  "customDependencies": {
+        |    "smithy4s": [
+        |      { "groupId": "software.amazon.smithy", "artifactId": "smithy-model", "version": "1.72.0" }
+        |    ]
+        |  },
+        |  "testSources": [],
+        |  "testResourceDirs": [],
+        |  "testDependencies": []
+        |}""".stripMargin
+    val decoded = io.circe.parser.parse(json).flatMap(_.as[SbtManifestModule])
+    assertEquals(
+      decoded.map(_.customDependencies),
+      Right(
+        Map(
+          "smithy4s" -> List(
+            SbtManifestDep("software.amazon.smithy", "smithy-model", "1.72.0")
+          )
+        )
+      )
+    )
+  }
+
+  test("defaults customDependencies to empty map when omitted") {
+    val json =
+      """{
+        |  "id": "app",
+        |  "scalaVersion": "3.3.4",
+        |  "mainClass": "Main",
+        |  "packageBin": "target/app.jar",
+        |  "dependsOn": [],
+        |  "sources": [],
+        |  "resourceDirs": [],
+        |  "dependencies": [],
+        |  "testSources": [],
+        |  "testResourceDirs": [],
+        |  "testDependencies": []
+        |}""".stripMargin
+    val decoded = io.circe.parser.parse(json).flatMap(_.as[SbtManifestModule])
+    assertEquals(decoded.map(_.customDependencies), Right(Map.empty))
+  }
+}

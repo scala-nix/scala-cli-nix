@@ -145,10 +145,12 @@ scala-cli-nix.buildSbtApp {
   src = ./.;
   module = "app";        # an sbt project id
   lockFile = ./scala.lock.json;
+  # Optional: extra source directories for codegen inputs (e.g. .smithy, .proto)
+  # extraSourceDirs = [ "modules/lsp/src/main/smithy" ];
 }
 ```
 
-The build packages `app` *and* every module it `dependsOn`, transitively, and puts all of their jars on the runtime classpath. `module` may be omitted only when the lockfile has exactly one module — and note that sbt synthesizes an aggregate root project for builds whose `build.sbt` doesn't define one, so a two-module build usually locks as three.
+The build packages `app` *and* every module it `dependsOn`, transitively, and puts all of their jars on the runtime classpath. The library part of that classpath is sbt's own `app / Runtime / fullClasspath`, read inside the sandbox, so eviction, `excludeDependencies` and `dependencyOverrides` apply exactly as in `sbt stage`. The lockfile only fills the offline cache. `module` may be omitted only when the lockfile has exactly one module — and note that sbt synthesizes an aggregate root project for builds whose `build.sbt` doesn't define one, so a two-module build usually locks as three.
 
 `buildSbtApps` builds every module that has a main class, returning an attrset keyed by project id:
 
@@ -167,7 +169,17 @@ checks.${system} = scala-cli-nix.collectChecks self.packages.${system};
 
 ### Plugins
 
-`project/plugins.sbt` is locked too: plugin coordinates are read from the meta-build and resolved transitively, so plugins work in the sandbox. Source-generating plugins run there as well — `examples/sbt-multi` uses `sbt-buildinfo`, whose generated sources are compiled inside the sandbox like any other.
+`project/plugins.sbt` is locked too: resolved plugin artifacts are read directly from sbt's meta-build report (`ModuleReport.artifacts`), so plugins (including custom plugin resolvers and multi-configuration plugin versions) work in the sandbox. Source-generating plugins run there as well — `examples/sbt-multi` uses `sbt-buildinfo`, whose generated sources are compiled inside the sandbox like any other. If a codegen plugin reads inputs outside `unmanagedSources` / `unmanagedResourceDirectories` (such as `src/main/smithy` or `src/main/protobuf`), pass those directories via `extraSourceDirs`.
+
+#### Plugins that resolve dependencies at task time
+
+Some plugins run a dependency resolution of their own while a task runs, outside any module's `update`. smithy4s does: `smithy4sAllDependenciesAsJars` resolves a synthetic module built from the `% Smithy4s` dependencies and the smithy4s deps listed in jar manifests. The module locks never see those artifacts, so the sandbox build fails with a download error. Name the key that holds the coordinates:
+
+```bash
+scn lock-sbt --scan-key 'Compile / smithy4sAllExternalDependencies'
+```
+
+The key is written as in `build.sbt`, without a project, and must hold a `Seq[ModuleID]`. It is read in every project that defines it. Its resolved closure is locked under `extraDependencies`, which goes into the sandbox's Coursier cache but never onto a runtime classpath. `--scan-key` is repeatable. The keys are recorded in the lockfile (`scanKeys`), so a later `scn lock-sbt` without the flag scans the same ones again; pass `--clear-scan-keys` to reset them.
 
 ### Caching
 
@@ -175,8 +187,7 @@ The sbt installation is split out into two derivations keyed only on `(sbtVersio
 
 ### Limitations
 
-- Unmanaged (`lib/`) jars aren't locked.
-- Source generators that call external tools or fetch at generation time won't work in the sandbox; self-contained ones do.
+- Source generators that call external tools or fetch at generation time (without exposing a `Seq[ModuleID]` key for `--scan-key`) won't work in the sandbox; self-contained ones do.
 - `scn init` doesn't scaffold sbt projects yet — write `derivation.nix` by hand.
 
 ## GraalVM native image

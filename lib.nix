@@ -648,8 +648,13 @@ let
       # `mkCacheDir` emits one mkdir+ln per artifact, so an empty dep list
       # yields an empty builder that never creates $out. Projects without
       # plugins simply get no plugin cache layered in.
+      #
+      # `extraDependencies` (`lock-sbt --scan-key`) are what plugins resolve at
+      # task time, outside any module's `update`: cache-only, like the plugins.
       pluginCaches = lib.optional (loaded.pluginDependencies != [])
-        (mkCacheDir "sbt-plugins-${pname}" loaded.pluginDependencies);
+        (mkCacheDir "sbt-plugins-${pname}" loaded.pluginDependencies)
+        ++ lib.optional (loaded.extraDependencies != [])
+        (mkCacheDir "sbt-extra-${pname}" loaded.extraDependencies);
       # Only this module's test sources are added: `<module>/test` compiles its
       # own Test config against the *Compile* config of the modules it depends
       # on, never their Test configs.
@@ -695,15 +700,16 @@ let
       closureCacheDeps = builtins.concatLists
         (builtins.map (m: sbtModuleAllDeps loaded.modules.${m}) closure);
       userDepsCache = mkCacheDir "sbt-deps-${pname}-${module}" closureCacheDeps;
-      # The runtime classpath, by contrast, takes only the main scope: munit
-      # has no business on the app's classpath.
-      closureRuntimeDeps = builtins.concatLists
-        (builtins.map (m: loaded.modules.${m}.libraryDependencies) closure);
       # `mkCacheDir` emits one mkdir+ln per artifact, so an empty dep list
       # yields an empty builder that never creates $out. Projects without
       # plugins simply get no plugin cache layered in.
+      #
+      # `extraDependencies` (`lock-sbt --scan-key`) are what plugins resolve at
+      # task time, outside any module's `update`: cache-only, like the plugins.
       pluginCaches = lib.optional (loaded.pluginDependencies != [])
-        (mkCacheDir "sbt-plugins-${pname}" loaded.pluginDependencies);
+        (mkCacheDir "sbt-plugins-${pname}" loaded.pluginDependencies)
+        ++ lib.optional (loaded.extraDependencies != [])
+        (mkCacheDir "sbt-extra-${pname}" loaded.extraDependencies);
 
       filteredSrc = prepareSbtSources sources resourceDirs src;
 
@@ -721,11 +727,40 @@ let
           else ''cp "${packageBin}" $out/share/${pname}/${m}.jar''
       ) closure;
       moduleJarPaths = builtins.map (m: "$out/share/${pname}/${m}.jar") closure;
-      # Deduplicated: two modules in the closure commonly resolve the same
-      # library, and listing a jar twice on the classpath is just noise.
-      libraryClasspath = lib.unique
-        (builtins.map (e: e.path) (jarEntries closureRuntimeDeps));
-      classpath = builtins.concatStringsSep ":" (libraryClasspath ++ moduleJarPaths);
+      closurePkgBins = lib.escapeShellArgs
+        (builtins.filter (p: p != "") (builtins.map (m: loaded.modules.${m}.packageBin) closure));
+
+      # The library classpath is sbt's own `<module> / Runtime / fullClasspath`,
+      # written out by the same sbt invocation that packages the jars, rather
+      # than a union of the lockfile's per-module dependency lists. Those are
+      # resolved one module at a time, outside sbt, so they hold several
+      # versions of one library (each module's own winner, plus jars of
+      # versions a POM merely declares) and ignore `excludeDependencies` and
+      # `dependencyOverrides`; the lockfile's job is to fill the offline cache,
+      # not to decide what is on the classpath. Each cache entry is a symlink
+      # chain into the store (`cp -rs` over `mkCacheDir`), so `realpath` turns
+      # it back into the fetched artifact's store path. Entries outside the
+      # store are the closure's own classes, which `moduleJarPaths` carries.
+      #
+      # `Global /`: in sbt 1 a root `.sbt` file only reaches the root project,
+      # and the task names its module explicitly anyway. `@transient` keeps
+      # sbt 2 from caching it to disk (see the lock-time manifest task).
+      classpathSbt = builtins.toFile "scn-classpath.sbt" ''
+        @transient val scnRuntimeClasspath = taskKey[Unit]("scala-cli-nix: write the app's runtime classpath")
+
+        Global / scnRuntimeClasspath := {
+          val conv = fileConverter.value
+          val cp = (LocalProject("${module}") / Runtime / fullClasspath).value
+          val paths = cp.map(_.data).map {
+            case f: java.io.File => f.toPath
+            case other => conv.toPath(other.asInstanceOf[xsbti.VirtualFileRef])
+          }
+          java.nio.file.Files.write(
+            java.nio.file.Paths.get(sys.env("SCN_CLASSPATH_OUT")),
+            paths.map(_.toString + "\n").mkString.getBytes("UTF-8")
+          )
+        }
+      '';
 
       mainClass =
         if moduleLock.mainClass != null
@@ -748,8 +783,10 @@ let
 
       buildPhase = ''
         runHook preBuild
+        cp ${classpathSbt} scn-classpath.sbt
+        export SCN_CLASSPATH_OUT=$TMPDIR/scn-classpath.txt
         java ${sbtLauncherOpts} -jar ${toolchain.launcherJar} \
-          ${packageTargets} < /dev/null
+          ${packageTargets} scnRuntimeClasspath < /dev/null
         runHook postBuild
       '';
 
@@ -757,8 +794,46 @@ let
         runHook preInstall
         mkdir -p $out/share/${pname} $out/bin
         ${builtins.concatStringsSep "\n        " installJarCommands}
+        libraryClasspath=
+        unmanagedIdx=0
+        # Every line ends in a newline (the task writes one after each path):
+        # `read` would silently drop an unterminated last line.
+        while IFS= read -r entry; do
+          # `fullClasspath` can name directories sbt never created (e.g. an
+          # empty/aggregate module's `classes` or `resource_managed`). Guard
+          # before `realpath` so missing parent dirs do not abort under `set -e`.
+          [ -e "$entry" ] || continue
+          resolved=$(realpath "$entry")
+          case "$resolved" in
+            ${builtins.storeDir}/*)
+              libraryClasspath="$libraryClasspath:$resolved"
+              ;;
+            *.jar)
+              if [ -f "$resolved" ]; then
+                # Skip the closure's own `packageBin` jars (already carried by
+                # `moduleJarPaths`); copy any other local jar (such as unmanaged
+                # `lib/*.jar`) into `$out` so it stays reachable at runtime.
+                isModuleJar=0
+                for modJar in ${closurePkgBins}; do
+                  if [ -e "$modJar" ] && [ "$resolved" = "$(realpath "$modJar")" ]; then
+                    isModuleJar=1
+                    break
+                  fi
+                done
+                if [ "$isModuleJar" -eq 0 ]; then
+                  mkdir -p $out/share/${pname}/unmanaged
+                  base=$(basename "$resolved")
+                  dest="$out/share/${pname}/unmanaged/$unmanagedIdx-$base"
+                  cp "$resolved" "$dest"
+                  libraryClasspath="$libraryClasspath:$dest"
+                  unmanagedIdx=$((unmanagedIdx + 1))
+                fi
+              fi
+              ;;
+          esac
+        done < "$SCN_CLASSPATH_OUT"
         makeWrapper ${openjdk}/bin/java $out/bin/${pname} \
-          --add-flags "-cp ${classpath} ${mainClass}"
+          --add-flags "-cp ${builtins.concatStringsSep ":" moduleJarPaths}$libraryClasspath ${mainClass}"
         runHook postInstall
       '';
     }) "JVM");
@@ -803,6 +878,7 @@ let
       sources = json.sources or [];
       resourceDirs = json.resourceDirs or [];
       pluginDependencies = fetchAll (json.pluginDependencies or []);
+      extraDependencies = fetchAll (json.extraDependencies or []);
       modules = builtins.mapAttrs (name: module:
         let t = module.test or null;
         in {
@@ -948,9 +1024,14 @@ in {
   # project for builds whose `build.sbt` doesn't define one, so a two-module
   # build usually locks as three modules and needs `module` passed explicitly.
   #
+  # `extraSourceDirs` lists project-relative directories (e.g.
+  # `[ "modules/lsp/src/main/smithy" ]`) to keep in the filtered source tree
+  # alongside locked sources and resources — useful for codegen plugins whose
+  # inputs are not in `unmanagedSources` or `unmanagedResourceDirectories`.
+  #
   # The module's test scope, if it has one, is exposed as `passthru.tests.test`
   # and so is picked up by `collectChecks`.
-  buildSbtApp = { pname, version, src, lockFile, module ? null, attrOverrides ? (attrs: _platform: attrs) }:
+  buildSbtApp = { pname, version, src, lockFile, module ? null, extraSourceDirs ? [], attrOverrides ? (attrs: _platform: attrs) }:
     let
       loaded = loadSbtLock lockFile;
       moduleNames = builtins.attrNames loaded.modules;
@@ -960,11 +1041,14 @@ in {
         else if builtins.length moduleNames == 1
         then builtins.head moduleNames
         else builtins.throw "scala-cli-nix: lockfile has multiple sbt modules (${builtins.concatStringsSep ", " moduleNames}). Pass `module` to buildSbtApp or use buildSbtApps.";
+      normalizedExtraDirs = builtins.map
+        (d: lib.removeSuffix "/" (lib.removePrefix "./" d))
+        extraSourceDirs;
     in buildSbtAppImpl {
       inherit pname version src loaded attrOverrides;
       module = resolvedModule;
       sources = loaded.sources;
-      resourceDirs = loaded.resourceDirs;
+      resourceDirs = loaded.resourceDirs ++ normalizedExtraDirs;
     };
 
   # Build every runnable sbt module from a lockfile, returning an attrset keyed
@@ -975,12 +1059,15 @@ in {
   # throw on evaluation would break `nix flake check` for the whole flake.
   # Build a library module deliberately — if you need its jar on its own — by
   # naming it via `buildSbtApp`'s `module`.
-  buildSbtApps = { pname, version, src, lockFile, attrOverrides ? (attrs: _platform: attrs) }:
+  buildSbtApps = { pname, version, src, lockFile, extraSourceDirs ? [], attrOverrides ? (attrs: _platform: attrs) }:
     let
       loaded = loadSbtLock lockFile;
       runnable = builtins.filter
         (m: loaded.modules.${m}.mainClass != null)
         (builtins.attrNames loaded.modules);
+      normalizedExtraDirs = builtins.map
+        (d: lib.removeSuffix "/" (lib.removePrefix "./" d))
+        extraSourceDirs;
     in builtins.listToAttrs (
       builtins.map (m:
         { name = nixKey m;
@@ -988,7 +1075,7 @@ in {
             inherit pname version src loaded attrOverrides;
             module = m;
             sources = loaded.sources;
-            resourceDirs = loaded.resourceDirs;
+            resourceDirs = loaded.resourceDirs ++ normalizedExtraDirs;
           };
         }
       ) runnable
