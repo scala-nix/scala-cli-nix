@@ -149,29 +149,29 @@ case class SbtModuleLock(
 case class SbtBootFile(path: String, url: String, sha256: String)
     derives Codec.AsObject
 
-/** Toolchain half of an sbt lockfile: everything needed to run real sbt
-  * offline inside the Nix sandbox. Deliberately carries nothing
-  * project-specific, so that two projects on the same sbt + Scala versions
-  * share these exact Nix store paths.
+/** Toolchain half of an sbt lockfile: everything needed to run real sbt offline
+  * inside the Nix sandbox. Deliberately carries nothing project-specific, so
+  * that two projects on the same sbt + Scala versions share these exact Nix
+  * store paths.
   *
   * Two distinct groupings, and the split matters:
-  *   - `bootFiles`: exactly the files the launcher keeps in its boot
-  *     directory, at exactly the paths it keeps them. Only resolved winners
-  *     end up here — a single evicted or duplicate-artifactId jar in that
-  *     directory makes sbt-launch die with sbt#4955.
+  *   - `bootFiles`: exactly the files the launcher keeps in its boot directory,
+  *     at exactly the paths it keeps them. Only resolved winners end up here —
+  *     a single evicted or duplicate-artifactId jar in that directory makes
+  *     sbt-launch die with sbt#4955.
   *   - `bootCoursierCache`: the *full* transitive set of the
   *     `org.scala-sbt:sbt:<sbtVersion>` resolution (JARs + POMs, including
   *     parent POMs, imported BOMs and evicted versions). This populates
   *     COURSIER_CACHE so sbt's own resolution succeeds offline at update time.
-  *     It also covers the meta-build: `project/` is compiled by sbt's own
-  *     Scala toolchain, whose compiler and compiler bridge fall out of this
-  *     same resolution.
+  *     It also covers the meta-build: `project/` is compiled by sbt's own Scala
+  *     toolchain, whose compiler and compiler bridge fall out of this same
+  *     resolution.
   *
   * `scalaInstance` and `compilerBridge` are full transitive sets with their
   * POMs, unioned across every distinct Scala version used by the build's
   * modules *and* sbt's own `scalaBootVersion` — so a build whose modules
-  * disagree on `scalaVersion`, or disagree with sbt's own Scala, still
-  * resolves offline.
+  * disagree on `scalaVersion`, or disagree with sbt's own Scala, still resolves
+  * offline.
   *
   * `launcherJar` is `org.scala-sbt:sbt-launch:<sbtVersion>`, which we exec
   * directly: nixpkgs' `sbt` is bundled with one specific Scala bootstrap
@@ -470,10 +470,11 @@ def absolutePath(s: String): IO[Path] = {
   * true (set by `--no-default-repositories` on `lock-coords`); we only add the
   * non-default repos otherwise.
   *
-  * When `noDefaults = true`, `urls` replaces the full repository list (ivy2Local
-  * + Maven Central are not included), so all artifacts must be reachable from
-  * the explicitly-listed repos. Useful when everything is mirrored in a private
-  * Artifactory/Nexus instance and Maven Central should not be contacted.
+  * When `noDefaults = true`, `urls` replaces the full repository list
+  * (ivy2Local + Maven Central are not included), so all artifacts must be
+  * reachable from the explicitly-listed repos. Useful when everything is
+  * mirrored in a private Artifactory/Nexus instance and Maven Central should
+  * not be contacted.
   *
   * Credentials are loaded by Coursier itself from
   * `~/.config/coursier/credentials.properties` (and `COURSIER_CREDENTIALS` /
@@ -562,7 +563,7 @@ def cachePathForUrl(url: String): Path =
 private def existingCachePath(url: String, root: Path): IO[Option[Path]] = {
   val primary = cachePathForUrlIn(root, url)
   Files[IO].exists(primary).flatMap {
-    case true => IO.pure(Some(primary))
+    case true                       => IO.pure(Some(primary))
     case false if root != cachePath =>
       val fallback = cachePathForUrlIn(cachePath, url)
       Files[IO].exists(fallback).map(Option.when(_)(fallback))
@@ -576,7 +577,7 @@ def findPomForJarIn(jarUrl: String, root: Path): IO[Option[Path]] =
     val directPomUrl = jarUrl.stripSuffix(".jar") + ".pom"
     existingCachePath(directPomUrl, root).flatMap {
       case some @ Some(_) => IO.pure(some)
-      case None =>
+      case None           =>
         // Classifier JAR: .../artifactId/version/artifactId-version-classifier.jar
         val jarPath = cachePathForUrlIn(root, jarUrl)
         val candidate = for {
@@ -586,13 +587,13 @@ def findPomForJarIn(jarUrl: String, root: Path): IO[Option[Path]] =
           artifactId = artifactDir.fileName.toString
         } yield (dir / s"$artifactId-$version.pom", s"$artifactId-$version.pom")
         candidate match {
-          case None => IO.pure(None)
+          case None                     => IO.pure(None)
           case Some((basePom, pomName)) =>
             Files[IO].exists(basePom).flatMap {
-              case true => IO.pure(Some(basePom))
+              case true                       => IO.pure(Some(basePom))
               case false if root != cachePath =>
                 cachePathForUrl(jarUrl).parent match {
-                  case None => IO.pure(None)
+                  case None              => IO.pure(None)
                   case Some(fallbackDir) =>
                     val fallbackBase = fallbackDir / pomName
                     Files[IO]
@@ -619,7 +620,7 @@ def ivyXmlUrlForJar(jarUrl: String): Option[String] = {
 
 def findIvyXmlForJarIn(jarUrl: String, root: Path): IO[Option[(String, Path)]] =
   ivyXmlUrlForJar(jarUrl) match {
-    case None => IO.pure(None)
+    case None         => IO.pure(None)
     case Some(ivyUrl) =>
       existingCachePath(ivyUrl, root).map(_.map(p => (ivyUrl, p)))
   }
@@ -865,7 +866,7 @@ def collectImportedBoms(
               val groupPath = g.replace('.', '/')
               val url = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
               existingCachePath(url, root).flatMap {
-                case None => IO.pure((acc, seen + key))
+                case None             => IO.pure((acc, seen + key))
                 case Some(bomPomPath) =>
                   for {
                     hash <- sha256Base64(bomPomPath)
@@ -891,8 +892,8 @@ def collectImportedBoms(
   * placeholders like ${project.version} — caller filters those out.
   *
   * A `<dependency>` with no `<version>` inherits it from an ancestor POM's
-  * `<dependencyManagement>`, which this function cannot see. Those are
-  * returned with the empty string as version; the caller resolves them via
+  * `<dependencyManagement>`, which this function cannot see. Those are returned
+  * with the empty string as version; the caller resolves them via
   * `collectAccumulatedDependencyManagement`.
   */
 def parseDeclaredDeps(pomContent: String): List[(String, String, String)] = {
@@ -1074,11 +1075,10 @@ def collectEntriesNoRecurse(
         findPomForJar(url).flatMap {
           case None =>
             findIvyXmlForJarIn(url, cachePath).flatMap {
-              case None => IO.pure(List(jarEntry))
+              case None                    => IO.pure(List(jarEntry))
               case Some((ivyUrl, ivyPath)) =>
-                sha256Base64(ivyPath).map(h =>
-                  List(jarEntry, ArtifactEntry(ivyUrl, h))
-                )
+                sha256Base64(ivyPath)
+                  .map(h => List(jarEntry, ArtifactEntry(ivyUrl, h)))
             }
           case Some(pomPath) =>
             val pomUrl = {
@@ -1333,7 +1333,6 @@ case class LockCoordsOptions(
     @Name("o")
     output: Option[String] = None
 )
-
 
 case class LockSbtOptions(
     @HelpMessage(
@@ -3070,13 +3069,13 @@ private val SbtManifestEnd = "##SCN_MANIFEST_END##"
   * multi-module: every setting is read once per project in the build, in a
   * stable order, so one task invocation describes the whole build. Note that
   * sbt synthesizes an aggregate root project for the build's base directory
-  * when `build.sbt` doesn't define one; it shows up here like any other
-  * module, with no sources and no main class.
+  * when `build.sbt` doesn't define one; it shows up here like any other module,
+  * with no sources and no main class.
   *
   * Plugins are read from the same task, out of the loaded build's plugin data,
-  * rather than by running a second task inside the meta-build. `reload
-  * plugins` / `reload return` would be the idiomatic way to reach `project/`,
-  * but sbt 2 removed those commands.
+  * rather than by running a second task inside the meta-build. `reload plugins`
+  * / `reload return` would be the idiomatic way to reach `project/`, but sbt 2
+  * removed those commands.
   *
   * `Compile / unmanagedSources` (not `sources`) is deliberate: `sources`
   * includes generated files under `target/`, which don't exist in the sandbox
@@ -3100,11 +3099,11 @@ private val SbtManifestEnd = "##SCN_MANIFEST_END##"
   * `scnManifest / aggregate := false` is load-bearing on sbt 2. There, bare
   * settings in a root `.sbt` file are applied to *every* subproject (sbt 1
   * scopes them to the root project only), so each subproject gets its own
-  * `scnManifest`, and running the key from an aggregating root would run all
-  * of them in parallel. Every copy prints the whole build's manifest, and the
-  * sentinel blocks interleave on stdout into something that isn't JSON.
-  * Turning aggregation off for the key leaves exactly one run, in the root
-  * project, which already describes every module.
+  * `scnManifest`, and running the key from an aggregating root would run all of
+  * them in parallel. Every copy prints the whole build's manifest, and the
+  * sentinel blocks interleave on stdout into something that isn't JSON. Turning
+  * aggregation off for the key leaves exactly one run, in the root project,
+  * which already describes every module.
   *
   * `@transient` on the key is load-bearing on sbt 2, which caches task results
   * to disk. Without it this task doesn't even compile there — sbt 2 wants a
@@ -3112,12 +3111,12 @@ private val SbtManifestEnd = "##SCN_MANIFEST_END##"
   * `ResolvedProject` / `ModuleID` / `VirtualFileRef` — and were a `HashWriter`
   * somehow found, the second lock of an unchanged project would be a cache hit
   * that prints nothing, failing on the missing sentinels. `@transient` is the
-  * opt-out sbt 2 itself suggests (alongside `Def.uncached`, which sbt 1
-  * doesn't have); being a plain Scala annotation, sbt 1 just ignores it.
+  * opt-out sbt 2 itself suggests (alongside `Def.uncached`, which sbt 1 doesn't
+  * have); being a plain Scala annotation, sbt 1 just ignores it.
   *
   * JSON is printed by hand rather than via a library: the meta-build has no
-  * JSON dependency and adding one would mean resolving it at an awkward
-  * moment. Output is sentinel-delimited so sbt's own logging can be discarded.
+  * JSON dependency and adding one would mean resolving it at an awkward moment.
+  * Output is sentinel-delimited so sbt's own logging can be discarded.
   *
   * We don't ask sbt for scalaInstance / compiler-bridge paths. The CLI
   * re-resolves both from canonical coordinates instead, which routes them
@@ -3325,16 +3324,16 @@ private val SbtManifestSbtBase: String =
   *
   * A scanned key is one whose value is a `Seq[ModuleID]` that something
   * resolves *outside* the project's `update` — typically a plugin task that
-  * builds a synthetic module and runs `dependencyResolution` on it at task
-  * time (smithy4s' `Compile / smithy4sAllExternalDependencies`). The module
-  * locks never see those artifacts, so the sandbox has to be told about them.
+  * builds a synthetic module and runs `dependencyResolution` on it at task time
+  * (smithy4s' `Compile / smithy4sAllExternalDependencies`). The module locks
+  * never see those artifacts, so the sandbox has to be told about them.
   *
   * Each key is spliced in verbatim as a Scala expression, so it is written the
   * way `build.sbt` would write it (`Compile / smithy4sAllExternalDependencies`)
   * and plugin `autoImport`s are in scope. It is read in each project that
-  * defines it (`getOpt`; a `ScopeFilter` with `.all` fails on an undefined
-  * key rather than skipping it), so one key may name something only some
-  * projects have. Per project rather than via `scnAllProjects` also because a
+  * defines it (`getOpt`; a `ScopeFilter` with `.all` fails on an undefined key
+  * rather than skipping it), so one key may name something only some projects
+  * have. Per project rather than via `scnAllProjects` also because a
   * cross-versioned coordinate needs that project's own Scala version for its
   * suffix.
   */
@@ -3449,10 +3448,11 @@ case class SbtManifest(
 ) derives Decoder
 
 /** Decide which `--scan-key` expressions `lock-sbt` should evaluate:
-  * - `--clear-scan-keys` resets persisted keys to empty (cannot be combined
-  *   with `--scan-key`).
-  * - Passing one or more `--scan-key` replaces persisted keys.
-  * - Omitting both carries forward the keys recorded in the existing lockfile.
+  *   - `--clear-scan-keys` resets persisted keys to empty (cannot be combined
+  *     with `--scan-key`).
+  *   - Passing one or more `--scan-key` replaces persisted keys.
+  *   - Omitting both carries forward the keys recorded in the existing
+  *     lockfile.
   */
 def resolveScanKeys(
     cliKeys: List[String],
@@ -3466,15 +3466,16 @@ def resolveScanKeys(
   else Right(persistedKeys)
 
 /** Partition meta-build plugin configurations into:
-  * 1. `(url, localPath)` pairs for artifacts already present under one of
-  *    `cacheRoots` (`http://` / `https://` Coursier cache entries), which can
-  *    be locked directly without re-resolving.
-  * 2. Deduplicated `(uncoveredDeps, forcedConfigDeps)` pairs for configurations
-  *    that contain at least one module needing fallback Coursier resolution
-  *    (because it has no artifact files, e.g. a POM-only aggregator, or has a
-  *    non-boot file outside the Coursier cache). Passing only `uncoveredDeps`
-  *    as roots while forcing `forcedConfigDeps` avoids re-fetching cached
-  *    plugins (which may come from custom resolvers in `project/plugins.sbt`).
+  *   1. `(url, localPath)` pairs for artifacts already present under one of
+  *      `cacheRoots` (`http://` / `https://` Coursier cache entries), which can
+  *      be locked directly without re-resolving.
+  *   2. Deduplicated `(uncoveredDeps, forcedConfigDeps)` pairs for
+  *      configurations that contain at least one module needing fallback
+  *      Coursier resolution (because it has no artifact files, e.g. a POM-only
+  *      aggregator, or has a non-boot file outside the Coursier cache). Passing
+  *      only `uncoveredDeps` as roots while forcing `forcedConfigDeps` avoids
+  *      re-fetching cached plugins (which may come from custom resolvers in
+  *      `project/plugins.sbt`).
   *
   * Files inside `bootDir` are ignored (they are already covered by the locked
   * sbt toolchain).
@@ -3522,9 +3523,9 @@ def partitionPluginConfigs(
 /** Transitive closure of the sbt projects `id` depends on, excluding `id`
   * itself. `direct` maps each project id to its immediate `dependsOn` ids.
   *
-  * Cycles can't occur in a well-formed sbt build, but a malformed one
-  * shouldn't hang the locker, so visited ids are tracked. The result is sorted
-  * for lockfile determinism; sbt works out the actual build order itself.
+  * Cycles can't occur in a well-formed sbt build, but a malformed one shouldn't
+  * hang the locker, so visited ids are tracked. The result is sorted for
+  * lockfile determinism; sbt works out the actual build order itself.
   */
 def transitiveInternalDeps(
     direct: Map[String, List[String]],
@@ -3533,9 +3534,9 @@ def transitiveInternalDeps(
   @scala.annotation.tailrec
   def loop(frontier: List[String], seen: Set[String]): Set[String] =
     frontier match {
-      case Nil => seen
+      case Nil                                 => seen
       case next :: rest if seen.contains(next) => loop(rest, seen)
-      case next :: rest =>
+      case next :: rest                        =>
         loop(direct.getOrElse(next, Nil) ++ rest, seen + next)
     }
   (loop(direct.getOrElse(id, Nil), Set.empty) - id).toList.sorted
@@ -3573,9 +3574,9 @@ private def extractSentinel(
   *
   * One sbt startup and one injected file. Reading the plugins from the main
   * build (see `SbtManifestSbt`) is what keeps it to one: the obvious route,
-  * `reload plugins` / `reload return` around a task defined in `project/`,
-  * only works on sbt 1 — sbt 2 removed those commands and rejects the command
-  * line with "Expected end of input".
+  * `reload plugins` / `reload return` around a task defined in `project/`, only
+  * works on sbt 1 — sbt 2 removed those commands and rejects the command line
+  * with "Expected end of input".
   */
 private def runSbtManifest(
     projectDir: Path,
@@ -3628,7 +3629,6 @@ private def runSbtManifest(
         }
     }
 }
-
 
 /** Coordinates whose resolution yields the Zinc `scalaInstance` for a given
   * Scala version — the compiler sbt will invoke. For Scala 3 that is
@@ -3694,7 +3694,9 @@ def computeSbtLock(
   // holds sbt's Scala stack, and for sbt 2 that is a Scala *3* compiler whose
   // version need not match anything the project compiles with.
   val scalaVersions =
-    (manifest.scalaBootVersion :: manifest.modules.map(_.scalaVersion)).distinct.sorted
+    (manifest.scalaBootVersion :: manifest.modules.map(
+      _.scalaVersion
+    )).distinct.sorted
 
   for {
     _ <- info(s"sbt version: ${C.bold}${manifest.sbtVersion}${C.reset}")
@@ -3710,7 +3712,8 @@ def computeSbtLock(
     _ <- manifest.modules.traverse_ { m =>
       val mc = m.mainClass.getOrElse("<none>")
       val deps =
-        if (m.dependsOn.isEmpty) "" else s", dependsOn ${m.dependsOn.mkString("+")}"
+        if (m.dependsOn.isEmpty) ""
+        else s", dependsOn ${m.dependsOn.mkString("+")}"
       info(
         s"  ${C.bold}${m.id}${C.reset}: ${m.sources.size} sources, " +
           s"${m.dependencies.size} deps, main class $mc$deps"
@@ -3809,7 +3812,9 @@ def computeSbtLock(
       else
         step(
           s"Resolving scanned keys (${scanKeys.mkString(", ")}): ${manifest.extraDependencies.distinct.size} coordinates..."
-        ) *> resolveAndHash(manifest.extraDependencies.distinct.map(_.toDependency))
+        ) *> resolveAndHash(
+          manifest.extraDependencies.distinct.map(_.toDependency)
+        )
     }
 
     // --- sbt launcher JAR, exec'd directly inside the sandbox ---
@@ -3927,7 +3932,7 @@ def lockSbt(opts: LockSbtOptions): IO[ExitCode] = withHashCache {
       opts.clearScanKeys,
       persistedScanKeys
     ) match {
-      case Left(msg) => error(msg).as(ExitCode.Error)
+      case Left(msg)       => error(msg).as(ExitCode.Error)
       case Right(scanKeys) =>
         for {
           _ <- info(
