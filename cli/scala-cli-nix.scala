@@ -3097,6 +3097,15 @@ private val SbtManifestEnd = "##SCN_MANIFEST_END##"
   * Statements have to be declarations too — a bare `println(...)` at the top
   * level of a `.sbt` file is a compile error in sbt 2.
   *
+  * `scnManifest / aggregate := false` is load-bearing on sbt 2. There, bare
+  * settings in a root `.sbt` file are applied to *every* subproject (sbt 1
+  * scopes them to the root project only), so each subproject gets its own
+  * `scnManifest`, and running the key from an aggregating root would run all
+  * of them in parallel. Every copy prints the whole build's manifest, and the
+  * sentinel blocks interleave on stdout into something that isn't JSON.
+  * Turning aggregation off for the key leaves exactly one run, in the root
+  * project, which already describes every module.
+  *
   * `@transient` on the key is load-bearing on sbt 2, which caches task results
   * to disk. Without it this task doesn't even compile there — sbt 2 wants a
   * `sjsonnew.HashWriter` for the whole input tuple and there is none for
@@ -3121,6 +3130,8 @@ private def sbtManifestSbt(scanKeys: List[String]): String =
 private val SbtManifestSbtBase: String =
   """@transient val scnManifest = taskKey[Unit]("scala-cli-nix build manifest")
     |val scnAllProjects = ScopeFilter(inAnyProject)
+    |
+    |scnManifest / aggregate := false
     |
     |scnManifest := {
     |  val projs = thisProject.all(scnAllProjects).value
@@ -3303,9 +3314,9 @@ private val SbtManifestSbtBase: String =
     |      ",\"scalaBootVersion\":" + q(scalaBootVersion) +
     |      ",\"pluginConfigs\":" + arr(pluginConfigsJson) +
     |      ",\"modules\":" + arr(moduleJson) + "}"
-    |  println("##SCN_MANIFEST_BEGIN##")
-    |  println(payload)
-    |  println("##SCN_MANIFEST_END##")
+    |  // One `println`, so nothing else writing to stdout can land between the
+    |  // sentinels and the payload.
+    |  println("##SCN_MANIFEST_BEGIN##\n" + payload + "\n##SCN_MANIFEST_END##")
     |}
     |""".stripMargin
 

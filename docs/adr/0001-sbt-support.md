@@ -86,6 +86,7 @@ The central design principle of this rework is: **the lockfile's job is to popul
 
 **Details:**
 - Uses `ScopeFilter(inAnyProject)` + `.all(...)` to inspect every project in a single sbt startup (including sbt's synthesized aggregate root, if any).
+- Sets `scnManifest / aggregate := false`. sbt 2 applies a root `.sbt` file's bare settings to every subproject, so without it an aggregating root runs one copy of the task per subproject in parallel and their sentinel blocks interleave on stdout. The block is also emitted in a single `println`.
 - Reads `Compile / unmanagedSources` (not `sources`, which includes generated files under `target/`), `unmanagedResourceDirectories`, `Compile / packageBin / artifactPath`, `Compile / mainClass`, `libraryDependencies`, and `thisProject` (`dependsOn`).
 - Normalizes paths via `fileConverter.value` (`realPath`), handling both sbt 1's `java.io.File` and sbt 2's `xsbti.VirtualFileRef` (`${OUT}/...`) without hardcoding sbt 2's output directory layout.
 - Resolves cross-versioned artifact names via sbt's own `CrossVersion(m.crossVersion, sv, sbv).map(_(m.name)).getOrElse(m.name)` rather than matching only `Binary`/`Full`, so `CrossVersion.for3Use2_13`, `binaryWith`, `constant`, and `patch` resolve accurately.
