@@ -3136,6 +3136,9 @@ private val SbtManifestSbtBase: String =
     |  val projs = thisProject.all(scnAllProjects).value
     |  val svs = scalaVersion.all(scnAllProjects).value
     |  val sbvs = scalaBinaryVersion.all(scnAllProjects).value
+    |  // sbt 2's `platform` ("jvm", "sjs1", "native0.5"), by name: sbt 1 has no
+    |  // such key, and reads this as undefined in every project.
+    |  val platforms = SettingKey[String]("platform").?.all(scnAllProjects).value
     |  val mcs = (Compile / mainClass).all(scnAllProjects).value
     |  val libs = libraryDependencies.all(scnAllProjects).value
     |  val mainSrcs = (Compile / unmanagedSources).all(scnAllProjects).value
@@ -3208,9 +3211,19 @@ private val SbtManifestSbtBase: String =
     |          left.trim.toLowerCase
     |        }.distinct
     |    }
-    |  def depJson(m: ModuleID, sv: String, sbv: String): String = {
+    |  // On sbt 2 a cross-versioned module is also suffixed with its platform
+    |  // when that is not the JVM: `"org.scala-js" %% "scalajs-dom"` in a
+    |  // Scala.js project is scalajs-dom_sjs1_3. The module's own platform
+    |  // (`.platform(...)`, which plugins set on their JVM-side artifacts) wins
+    |  // over the project's. `platformOpt` is sbt 2's, so it is read reflectively.
+    |  def platformOpt(m: ModuleID): Option[String] =
+    |    scala.util.Try(m.getClass.getMethod("platformOpt").invoke(m))
+    |      .toOption
+    |      .collect { case Some(p: String) => p }
+    |  def depJson(m: ModuleID, sv: String, sbv: String, projectPlatform: Option[String]): String = {
+    |    val platform = platformOpt(m).orElse(projectPlatform).filter(_ != "jvm")
     |    val name = CrossVersion(m.crossVersion, sv, sbv)
-    |      .map(_(m.name))
+    |      .map(cross => cross(platform.fold(m.name)(p => m.name + "_" + p)))
     |      .getOrElse(m.name)
     |    "{\"groupId\":" + q(m.organization) + ",\"artifactId\":" + q(name) +
     |      ",\"version\":" + q(m.revision) + "}"
@@ -3219,16 +3232,17 @@ private val SbtManifestSbtBase: String =
     |  val moduleJson = projs.zipWithIndex.map { case (p, i) =>
     |    val sv = svs(i)
     |    val sbv = sbvs(i)
+    |    val platform = platforms(i)
     |    val declared = libs(i).filterNot(isScalaStd).distinct
     |    val mainDeps = declared
     |      .filter(m => depScopes(m).exists(mainScopes.contains))
-    |      .map(m => depJson(m, sv, sbv))
+    |      .map(m => depJson(m, sv, sbv, platform))
     |    val testDeps = declared
     |      .filter(m => depScopes(m).exists(_.startsWith("test")))
-    |      .map(m => depJson(m, sv, sbv))
+    |      .map(m => depJson(m, sv, sbv, platform))
     |    val customByScope = declared
     |      .flatMap { m =>
-    |        val j = depJson(m, sv, sbv)
+    |        val j = depJson(m, sv, sbv, platform)
     |        depScopes(m)
     |          .filterNot(s => mainScopes.contains(s) || s.startsWith("test"))
     |          .map(s => (s, j))
