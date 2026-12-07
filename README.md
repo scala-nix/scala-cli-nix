@@ -150,10 +150,14 @@ scala-cli-nix.buildSbtApp {
   lockFile = ./scala.lock.json;
   # Optional: extra source directories for codegen inputs (e.g. .smithy, .proto)
   # extraSourceDirs = [ "modules/lsp/src/main/smithy" ];
+  # Optional: modules the build needs without `dependsOn` reaching them (see below)
+  # extraModules = [ "frontend" ];
 }
 ```
 
 The build packages `app` *and* every module it `dependsOn`, transitively, and puts all of their jars on the runtime classpath. The library part of that classpath is sbt's own `app / Runtime / fullClasspath`, read inside the sandbox, so eviction, `excludeDependencies` and `dependencyOverrides` apply exactly as in `sbt stage`. The lockfile only fills the offline cache. `module` may be omitted only when the lockfile has exactly one module — and note that sbt synthesizes an aggregate root project for builds whose `build.sbt` doesn't define one, so a two-module build usually locks as three.
+
+A module the build reaches some other way than `dependsOn` is not in that closure, so its `update` fails offline. One case is a Scala.js project whose linked output a JVM module's resource generator copies into its jar. Name it in `extraModules`. Its dependencies, and those of the modules it `dependsOn`, go into the offline cache. It is not packaged and not put on the runtime classpath.
 
 `buildSbtApps` builds every module that has a main class, returning an attrset keyed by project id:
 
@@ -182,7 +186,7 @@ Some plugins run a dependency resolution of their own while a task runs, outside
 scn lock-sbt --scan-key 'Compile / smithy4sAllExternalDependencies'
 ```
 
-The key is written as in `build.sbt`, without a project, and must hold a `Seq[ModuleID]`. It is read in every project that defines it. Its resolved closure is locked under `extraDependencies`, which goes into the sandbox's Coursier cache but never onto a runtime classpath. `--scan-key` is repeatable. The keys are recorded in the lockfile (`scanKeys`), so a later `scn lock-sbt` without the flag scans the same ones again; pass `--clear-scan-keys` to reset them.
+The key is written as in `build.sbt`, without a project, and must hold a `Seq[ModuleID]`. A key `build.sbt` declares itself has to come in through a plugin's `autoImport` (a `project/*.scala` `AutoPlugin`), since lock-sbt reads it from a `.sbt` file of its own. It is read in every project that defines it. The coordinates are resolved together *and* each on its own, and the union is locked under `extraDependencies`, because a plugin may resolve each one separately and get a lower version of a shared library than a joint resolution would. sbt-scalajs does this with its linker (`Seq("org.scala-js" %% "scalajs-linker" % scalaJSVersion)`). The union goes into the sandbox's Coursier cache but never onto a runtime classpath. `--scan-key` is repeatable. The keys are recorded in the lockfile (`scanKeys`), so a later `scn lock-sbt` without the flag scans the same ones again; pass `--clear-scan-keys` to reset them.
 
 ### Caching
 

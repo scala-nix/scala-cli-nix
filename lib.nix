@@ -622,6 +622,18 @@ let
         (builtins.throw "scala-cli-nix: lockfile has no sbt module \"${module}\" (have: ${builtins.concatStringsSep ", " (builtins.attrNames loaded.modules)}). Re-run `scn lock-sbt` if the build changed.");
     in [ module ] ++ moduleLock.internalDependencies;
 
+  # Modules the build reaches without `dependsOn`, named by `extraModules`: a
+  # task that uses another project's output, such as a JVM module's resource
+  # generator linking a Scala.js one. Their dependencies, and those of the
+  # modules they `dependsOn`, go into the cache, so their `update` resolves
+  # offline; they are neither packaged nor on the runtime classpath, which is
+  # sbt's own (`scnRuntimeClasspath`).
+  sbtExtraModules = loaded: extraModules:
+    builtins.concatMap (m:
+      if loaded.modules ? ${m} then sbtBuildClosure loaded m
+      else builtins.throw "scala-cli-nix: extraModules names \"${m}\", which the lockfile has no sbt module for (have: ${builtins.concatStringsSep ", " (builtins.attrNames loaded.modules)}).")
+    extraModules;
+
   # Everything a module's `update` will try to resolve. sbt resolves all of a
   # project's configurations in one go, so the test scope counts even when only
   # the main scope is being built.
@@ -634,7 +646,7 @@ let
   jarEntries = entries:
     builtins.filter (e: builtins.match ".*\\.jar" e.dep.url != null) entries;
 
-  buildSbtTest = { pname, version, src, sources, resourceDirs, loaded, module, attrOverrides }:
+  buildSbtTest = { pname, version, src, sources, resourceDirs, loaded, module, extraModules, attrOverrides }:
     let
       moduleLock = loaded.modules.${module};
       toolchain = mkSbtToolchain loaded.sbt;
@@ -643,7 +655,8 @@ let
       # compiles against the main scope, and sbt's `update` resolves all of a
       # project's configurations together regardless of which one is asked for.
       closureCacheDeps = builtins.concatLists
-        (builtins.map (m: sbtModuleAllDeps loaded.modules.${m}) closure);
+        (builtins.map (m: sbtModuleAllDeps loaded.modules.${m})
+          (lib.unique (closure ++ sbtExtraModules loaded extraModules)));
       depsCache = mkCacheDir "sbt-test-deps-${pname}-${module}" closureCacheDeps;
       # `mkCacheDir` emits one mkdir+ln per artifact, so an empty dep list
       # yields an empty builder that never creates $out. Projects without
@@ -683,11 +696,11 @@ let
       '';
     }) "JVM");
 
-  mkSbtTests = { pname, version, src, sources, resourceDirs, loaded, module, attrOverrides }:
+  mkSbtTests = { pname, version, src, sources, resourceDirs, loaded, module, extraModules, attrOverrides }:
     if loaded.modules.${module}.test == null then {}
-    else { test = buildSbtTest { inherit pname version src sources resourceDirs loaded module attrOverrides; }; };
+    else { test = buildSbtTest { inherit pname version src sources resourceDirs loaded module extraModules attrOverrides; }; };
 
-  buildSbtAppImpl = { pname, version, src, sources, resourceDirs, loaded, module, attrOverrides }:
+  buildSbtAppImpl = { pname, version, src, sources, resourceDirs, loaded, module, extraModules, attrOverrides }:
     let
       moduleLock = loaded.modules.${module};
       toolchain = mkSbtToolchain loaded.sbt;
@@ -698,7 +711,8 @@ let
       # `app/package` still resolves `app`'s Test configuration — the cache
       # needs the test dependencies even though nothing here compiles tests.
       closureCacheDeps = builtins.concatLists
-        (builtins.map (m: sbtModuleAllDeps loaded.modules.${m}) closure);
+        (builtins.map (m: sbtModuleAllDeps loaded.modules.${m})
+          (lib.unique (closure ++ sbtExtraModules loaded extraModules)));
       userDepsCache = mkCacheDir "sbt-deps-${pname}-${module}" closureCacheDeps;
       # `mkCacheDir` emits one mkdir+ln per artifact, so an empty dep list
       # yields an empty builder that never creates $out. Projects without
@@ -772,7 +786,7 @@ let
       buildInputs = [ openjdk makeWrapper ];
       meta.mainProgram = pname;
       passthru.tests = mkSbtTests {
-        inherit pname version src sources resourceDirs loaded module attrOverrides;
+        inherit pname version src sources resourceDirs loaded module extraModules attrOverrides;
       };
 
       configurePhase = ''
@@ -1029,9 +1043,14 @@ in {
   # alongside locked sources and resources — useful for codegen plugins whose
   # inputs are not in `unmanagedSources` or `unmanagedResourceDirectories`.
   #
+  # `extraModules` names sbt projects the build needs but does not reach through
+  # `dependsOn`, e.g. a Scala.js project whose linked output a JVM module's
+  # resource generator copies in. Only their dependencies are added (to the
+  # offline cache); without them their `update` fails in the sandbox.
+  #
   # The module's test scope, if it has one, is exposed as `passthru.tests.test`
   # and so is picked up by `collectChecks`.
-  buildSbtApp = { pname, version, src, lockFile, module ? null, extraSourceDirs ? [], attrOverrides ? (attrs: _platform: attrs) }:
+  buildSbtApp = { pname, version, src, lockFile, module ? null, extraSourceDirs ? [], extraModules ? [], attrOverrides ? (attrs: _platform: attrs) }:
     let
       loaded = loadSbtLock lockFile;
       moduleNames = builtins.attrNames loaded.modules;
@@ -1045,7 +1064,7 @@ in {
         (d: lib.removeSuffix "/" (lib.removePrefix "./" d))
         extraSourceDirs;
     in buildSbtAppImpl {
-      inherit pname version src loaded attrOverrides;
+      inherit pname version src loaded extraModules attrOverrides;
       module = resolvedModule;
       sources = loaded.sources;
       resourceDirs = loaded.resourceDirs ++ normalizedExtraDirs;
@@ -1059,7 +1078,7 @@ in {
   # throw on evaluation would break `nix flake check` for the whole flake.
   # Build a library module deliberately — if you need its jar on its own — by
   # naming it via `buildSbtApp`'s `module`.
-  buildSbtApps = { pname, version, src, lockFile, extraSourceDirs ? [], attrOverrides ? (attrs: _platform: attrs) }:
+  buildSbtApps = { pname, version, src, lockFile, extraSourceDirs ? [], extraModules ? [], attrOverrides ? (attrs: _platform: attrs) }:
     let
       loaded = loadSbtLock lockFile;
       runnable = builtins.filter
@@ -1072,7 +1091,7 @@ in {
       builtins.map (m:
         { name = nixKey m;
           value = buildSbtAppImpl {
-            inherit pname version src loaded attrOverrides;
+            inherit pname version src loaded extraModules attrOverrides;
             module = m;
             sources = loaded.sources;
             resourceDirs = loaded.resourceDirs ++ normalizedExtraDirs;

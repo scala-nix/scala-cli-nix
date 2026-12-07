@@ -12,6 +12,7 @@
 import cats.effect.ExitCode
 import cats.effect.IO
 import cats.effect.Ref
+import cats.effect.syntax.all.*
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import caseapp.*
@@ -3868,6 +3869,26 @@ private def resolveAndHash(
   if (deps.isEmpty) IO.pure(Nil)
   else fetchArtifacts(deps*).flatMap(collectEntries).map(sortedEntries)
 
+/** Like [[resolveAndHash]], for `--scan-key` coordinates: the union of
+  * resolving them all together and resolving each one on its own.
+  *
+  * A plugin resolves what a scanned key holds at task time, often each thing in
+  * a resolution of its own (Scala.js's linker, apart from the project's
+  * libraries). One joint resolution keeps only the highest version of a library
+  * two coordinates share, so the lower one the other task asks for would be
+  * missing from the sandbox. The joint resolution is kept too, for a plugin
+  * that resolves a key's coordinates together.
+  */
+private def resolveEachAndHash(
+    deps: List[Dependency]
+)(using HashCache, Repos): IO[List[ArtifactEntry]] =
+  if (deps.sizeIs <= 1) resolveAndHash(deps)
+  else
+    (fetchArtifacts(deps*), deps.parTraverseN(8)(dep => fetchArtifacts(dep)))
+      .parMapN((joint, each) => (joint :: each).flatten.distinctBy(_._1.getUrl))
+      .flatMap(collectEntries)
+      .map(sortedEntries)
+
 def computeSbtLock(
     manifest: SbtManifest,
     scanKeys: List[String]
@@ -3996,7 +4017,7 @@ def computeSbtLock(
       else
         step(
           s"Resolving scanned keys (${scanKeys.mkString(", ")}): ${manifest.extraDependencies.distinct.size} coordinates..."
-        ) *> resolveAndHash(
+        ) *> resolveEachAndHash(
           manifest.extraDependencies.distinct.map(_.toDependency)
         )
     }
