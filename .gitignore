@@ -4,3 +4,4 @@ known-users
 .env.local
 .secrets/
 .scala-build/
+.bsp
