@@ -1297,7 +1297,15 @@ case class LockOptions(
     src: Option[String] = None
 )
 case class InitOptions(
-    ref: Option[String] = None
+    ref: Option[String] = None,
+    @HelpMessage(
+      "sbt builds only: extra Maven repository URL to add to Coursier resolution (e.g. an Artifactory virtual repo), as in `lock-sbt`. Repeatable. scala-cli projects declare theirs with `//> using repository` instead."
+    )
+    repository: List[String] = Nil,
+    @HelpMessage(
+      "sbt builds only: do not include Maven Central (or ivy2Local) in the Coursier resolution, as in `lock-sbt`. All artifacts must be reachable from the --repository URLs."
+    )
+    noDefaultRepositories: Boolean = false
 )
 
 case class LockCoordsOptions(
@@ -1741,25 +1749,59 @@ def resolveScalaCliNixUrl(ref: Option[String]): IO[String] = {
 
 def init(
     inputs: List[String],
-    ref: Option[String]
-)(using Client[IO]): IO[ExitCode] =
+    opts: InitOptions
+)(using Client[IO]): IO[ExitCode] = {
+  val ref = opts.ref
+  // `--repository` / `--no-default-repositories` only reach the sbt path:
+  // scala-cli projects declare repositories in their sources, which `lock`
+  // picks up from `export --json`.
+  val repos = Repos(opts.repository.distinct, opts.noDefaultRepositories)
+  val warnUnusedRepos: IO[Unit] =
+    warn(
+      "--repository / --no-default-repositories only apply to sbt builds; ignoring them. " +
+        "scala-cli projects declare repositories with `//> using repository`."
+    ).whenA(opts.repository.nonEmpty || opts.noDefaultRepositories)
   for {
     cwd <- Files[IO].currentWorkingDirectory
-    lockExists <- Files[IO].exists(cwd / "scala.lock.json")
+    lockPath = cwd / "scala.lock.json"
+    lockExists <- Files[IO].exists(lockPath)
+    // Only a bare `init` picks the sbt path: positional inputs are scala-cli
+    // sources or a GitHub URL, whatever else sits in the directory.
+    isSbt <-
+      if (inputs.isEmpty) Files[IO].exists(cwd / "build.sbt")
+      else IO.pure(false)
     result <-
       if (lockExists)
-        info(
-          s"${C.bold}scala.lock.json${C.reset} already exists, running ${C.bold}lock${C.reset} instead."
-        ) *> lock(inputs, sourceRoot = None)
+        readFile(lockPath).flatMap { existing =>
+          lockfileKind(existing) match {
+            case Some("sbt") =>
+              info(
+                s"${C.bold}scala.lock.json${C.reset} already exists, running ${C.bold}lock-sbt${C.reset} instead."
+              ) *> lockSbt(
+                LockSbtOptions(
+                  repository = opts.repository,
+                  noDefaultRepositories = opts.noDefaultRepositories
+                )
+              )
+            case _ =>
+              warnUnusedRepos *> info(
+                s"${C.bold}scala.lock.json${C.reset} already exists, running ${C.bold}lock${C.reset} instead."
+              ) *> lock(inputs, sourceRoot = None)
+          }
+        }
       else
         inputs match {
           case singleUrl :: Nil if looksLikeGitHubUrl(singleUrl) =>
             IO.fromEither(
               parseGitHubUrl(singleUrl)
                 .leftMap(msg => new RuntimeException(msg))
-            ).flatMap(doInitFromGitHub(cwd, _, ref))
+            ).flatMap(repo =>
+              warnUnusedRepos *> doInitFromGitHub(cwd, repo, ref)
+            )
           case _ if inputs.nonEmpty =>
-            doInit(cwd, inputs, ref)
+            warnUnusedRepos *> doInit(cwd, inputs, ref)
+          case _ if isSbt =>
+            doInitSbt(cwd, ref, repos)
           case _ =>
             Files[IO]
               .list(cwd)
@@ -1768,13 +1810,15 @@ def init(
               .toList
               .flatMap { scalaFiles =>
                 if (scalaFiles.isEmpty)
-                  error("No .scala files found in current directory.")
-                    .as(ExitCode.Error)
+                  error(
+                    "No .scala files or build.sbt found in current directory."
+                  ).as(ExitCode.Error)
                 else
-                  doInit(cwd, inputs, ref)
+                  warnUnusedRepos *> doInit(cwd, inputs, ref)
               }
         }
   } yield result
+}
 
 private def looksLikeGitHubUrl(s: String): Boolean = {
   val lower = s.toLowerCase
@@ -1783,41 +1827,163 @@ private def looksLikeGitHubUrl(s: String): Boolean = {
   )
 }
 
-private def doInit(
-    cwd: Path,
-    inputs: List[String],
-    ref: Option[String]
-): IO[ExitCode] = withHashCache {
-  val pname = cwd.fileName.toString
+/** The lockfile's top-level `kind`, if it parses. A lockfile without one is a
+  * scala-cli lockfile, which the caller treats the same as an unreadable one.
+  */
+def lockfileKind(content: String): Option[String] =
+  parseJson(content).toOption.flatMap(_.hcursor.get[String]("kind").toOption)
 
-  def prepareDerivation(
-      isCross: Boolean
-  ): IO[(List[(Path, String)], List[String])] =
+/** What a local `init` scaffolds around its lockfile. The two local flavours
+  * (scala-cli and sbt) differ only in the derivation they write, whether
+  * `callPackage ./derivation.nix` yields one package or an attrset of them, and
+  * which build tool the devShell offers.
+  */
+case class InitScaffold(
+    derivation: String,
+    buildFn: String,
+    returnsAttrset: Boolean,
+    devShellTool: String
+)
+
+def scalaCliInitScaffold(pname: String, isCross: Boolean): InitScaffold = {
+  val buildFn = if (isCross) "buildScalaCliApps" else "buildScalaCliApp"
+  InitScaffold(
+    derivation = s"""{ scala-cli-nix }:
+                    |
+                    |scala-cli-nix.$buildFn {
+                    |  pname = "$pname";
+                    |  version = "0.1.0";
+                    |  src = ./.;
+                    |  lockFile = ./scala.lock.json;
+                    |}
+                    |""".stripMargin,
+    buildFn = buildFn,
+    returnsAttrset = isCross,
+    devShellTool = "scala-cli"
+  )
+}
+
+/** Pick the sbt builder from the build's shape:
+  *   - one runnable module → `buildSbtApp`, naming the `module` only when the
+  *     lockfile has more than one (sbt's synthesized aggregate root counts, so
+  *     a two-project build usually needs it);
+  *   - several → `buildSbtApps`, an attrset keyed by project id.
+  *
+  * A build with no main class anywhere is a library, which the sbt builders
+  * can't package as an app; that's a `Left` with the fix.
+  */
+def sbtInitScaffold(
+    pname: String,
+    moduleIds: List[String],
+    runnable: List[String]
+): Either[String, InitScaffold] = {
+  def scaffold(buildFn: String, moduleLine: String, attrset: Boolean) =
+    InitScaffold(
+      derivation = s"""{ scala-cli-nix }:
+                      |
+                      |scala-cli-nix.$buildFn {
+                      |  pname = "$pname";
+                      |  version = "0.1.0";
+                      |  src = ./.;
+                      |$moduleLine  lockFile = ./scala.lock.json;
+                      |}
+                      |""".stripMargin,
+      buildFn = buildFn,
+      returnsAttrset = attrset,
+      devShellTool = "sbt"
+    )
+  runnable.sorted match {
+    case Nil =>
+      Left(
+        s"No sbt module has a main class (modules: ${moduleIds.sorted.mkString(", ")}). " +
+          """Set `Compile / mainClass := Some("...")` for the app module in build.sbt and run `scn init` again."""
+      )
+    case only :: Nil if moduleIds.sizeIs > 1 =>
+      Right(scaffold("buildSbtApp", s"""  module = "$only";\n""", false))
+    case _ :: Nil =>
+      Right(scaffold("buildSbtApp", "", false))
+    case _ =>
+      Right(scaffold("buildSbtApps", "", true))
+  }
+}
+
+def renderInitFlake(scaffold: InitScaffold, scalaCliNixUrl: String): String = {
+  // An attrset from callPackage (cross scala-cli builds, `buildSbtApps`) becomes
+  // `packages.${system}` as is, e.g. packages.${system}.jvm — no default
+  // package. A single derivation is wrapped as { default = ...; } so
+  // `nix build` works without naming it.
+  val packagesExpr =
+    if (scaffold.returnsAttrset) "pkgs.callPackage ./derivation.nix { }"
+    else "{ default = pkgs.callPackage ./derivation.nix { }; }"
+  s"""|{
+      |  inputs = {
+      |    nixpkgs.url = "github:NixOS/nixpkgs";
+      |    scala-cli-nix.url = "$scalaCliNixUrl";
+      |    scala-cli-nix.inputs.nixpkgs.follows = "nixpkgs";
+      |  };
+      |
+      |  outputs = { self, nixpkgs, scala-cli-nix, ... }:
+      |    let
+      |      forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      |    in {
+      |      packages = forAllSystems (system:
+      |        let
+      |          pkgs = import nixpkgs {
+      |            inherit system;
+      |            overlays = [ scala-cli-nix.overlays.default ];
+      |          };
+      |        in $packagesExpr
+      |      );
+      |
+      |      # Pull `passthru.tests` from every package into checks, so
+      |      # `nix flake check` runs the test scope of each target.
+      |      checks = forAllSystems (system:
+      |        let
+      |          pkgs = import nixpkgs {
+      |            inherit system;
+      |            overlays = [ scala-cli-nix.overlays.default ];
+      |          };
+      |        in pkgs.scala-cli-nix.collectChecks self.packages.$${system}
+      |      );
+      |
+      |      devShells = forAllSystems (system:
+      |        let
+      |          pkgs = import nixpkgs {
+      |            inherit system;
+      |            overlays = [ scala-cli-nix.overlays.default ];
+      |          };
+      |        in {
+      |          default = pkgs.mkShell {
+      |            buildInputs = [
+      |              pkgs.${scaffold.devShellTool}
+      |              pkgs.scala-cli-nix-cli
+      |            ];
+      |          };
+      |        }
+      |      );
+      |    };
+      |}
+      |""".stripMargin
+}
+
+/** Files for `derivation.nix` and `flake.nix`, minus any that already exist. An
+  * existing flake gets printed instructions for wiring the package in instead
+  * of being overwritten; an existing derivation is left alone.
+  */
+private def prepareInitFiles(
+    cwd: Path,
+    scaffold: InitScaffold,
+    scalaCliNixUrl: String
+): IO[List[(Path, String)]] = {
+  val prepareDerivation: IO[List[(Path, String)]] =
     Files[IO].exists(cwd / "derivation.nix").flatMap {
       case true =>
-        warn("derivation.nix already exists, skipping.")
-          .as((Nil, Nil))
+        warn("derivation.nix already exists, skipping.").as(Nil)
       case false =>
-        val buildFn = if (isCross) "buildScalaCliApps" else "buildScalaCliApp"
-        val content =
-          s"""{ scala-cli-nix }:
-             |
-             |scala-cli-nix.$buildFn {
-             |  pname = "$pname";
-             |  version = "0.1.0";
-             |  src = ./.;
-             |  lockFile = ./scala.lock.json;
-             |}
-             |""".stripMargin
-        IO.pure(
-          (List(cwd / "derivation.nix" -> content), List("derivation.nix"))
-        )
+        IO.pure(List(cwd / "derivation.nix" -> scaffold.derivation))
     }
 
-  def prepareFlake(
-      isCross: Boolean,
-      scalaCliNixUrl: String
-  ): IO[(List[(Path, String)], List[String])] =
+  val prepareFlake: IO[List[(Path, String)]] =
     Files[IO].exists(cwd / "flake.nix").flatMap {
       case true =>
         errln("") *>
@@ -1844,8 +2010,8 @@ private def doInit(
           errln(s"  ${C.bold}3.${C.reset} Add the package(s):") *>
           errln("") *>
           errln(
-            if (isCross)
-              s"    ${C.dim}# buildScalaCliApps returns an attrset — flatten into packages:${C.reset}\n" +
+            if (scaffold.returnsAttrset)
+              s"    ${C.dim}# ${scaffold.buildFn} returns an attrset — flatten into packages:${C.reset}\n" +
                 s"    ${C.dim}pkgs.callPackage ./derivation.nix { }${C.reset}"
             else
               s"    ${C.dim}packages.default = pkgs.callPackage ./derivation.nix { };${C.reset}"
@@ -1863,90 +2029,29 @@ private def doInit(
             s"  ${C.bold}5.${C.reset} Add to your devShell (provides ${C.dim}scala-cli-nix${C.reset} and the ${C.dim}scn${C.reset} alias):"
           ) *>
           errln("") *>
-          errln(s"    ${C.dim}pkgs.scala-cli${C.reset}") *>
+          errln(s"    ${C.dim}pkgs.${scaffold.devShellTool}${C.reset}") *>
           errln(s"    ${C.dim}pkgs.scala-cli-nix-cli${C.reset}") *>
-          errln("").as((Nil, Nil))
+          errln("").as(Nil)
       case false =>
-        // For cross projects, flatten the attrset from buildScalaCliApps into named packages
-        // (e.g. packages.${system}.jvm, packages.${system}.native) — no default package.
-        // For cross projects, callPackage returns an attrset { jvm = ...; native = ...; }
-        // which becomes the value of `packages.${system}` directly. For single-target,
-        // wrap it as { default = ...; } so `nix build` works without a target name.
-        val packagesExpr =
-          if (isCross) "pkgs.callPackage ./derivation.nix { }"
-          else "{ default = pkgs.callPackage ./derivation.nix { }; }"
-        val content =
-          s"""|{
-              |  inputs = {
-              |    nixpkgs.url = "github:NixOS/nixpkgs";
-              |    scala-cli-nix.url = "$scalaCliNixUrl";
-              |    scala-cli-nix.inputs.nixpkgs.follows = "nixpkgs";
-              |  };
-              |
-              |  outputs = { self, nixpkgs, scala-cli-nix, ... }:
-              |    let
-              |      forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-darwin" "x86_64-darwin" ];
-              |    in {
-              |      packages = forAllSystems (system:
-              |        let
-              |          pkgs = import nixpkgs {
-              |            inherit system;
-              |            overlays = [ scala-cli-nix.overlays.default ];
-              |          };
-              |        in $packagesExpr
-              |      );
-              |
-              |      # Pull `passthru.tests` from every package into checks, so
-              |      # `nix flake check` runs the test scope of each target.
-              |      checks = forAllSystems (system:
-              |        let
-              |          pkgs = import nixpkgs {
-              |            inherit system;
-              |            overlays = [ scala-cli-nix.overlays.default ];
-              |          };
-              |        in pkgs.scala-cli-nix.collectChecks self.packages.$${system}
-              |      );
-              |
-              |      devShells = forAllSystems (system:
-              |        let
-              |          pkgs = import nixpkgs {
-              |            inherit system;
-              |            overlays = [ scala-cli-nix.overlays.default ];
-              |          };
-              |        in {
-              |          default = pkgs.mkShell {
-              |            buildInputs = [
-              |              pkgs.scala-cli
-              |              pkgs.scala-cli-nix-cli
-              |            ];
-              |          };
-              |        }
-              |      );
-              |    };
-              |}
-              |""".stripMargin
-        IO.pure((List(cwd / "flake.nix" -> content), List("flake.nix")))
+        IO.pure(
+          List(cwd / "flake.nix" -> renderInitFlake(scaffold, scalaCliNixUrl))
+        )
     }
 
+  (prepareDerivation, prepareFlake).mapN(_ ++ _)
+}
+
+/** Write the scaffolded files and the lockfile, then `git add` them when cwd is
+  * in a work tree — an unstaged `flake.nix` is invisible to `nix build`.
+  */
+private def writeInitFiles(
+    cwd: Path,
+    scaffoldFiles: List[(Path, String)],
+    lockContent: String
+): IO[ExitCode] = {
+  val pendingFiles = scaffoldFiles :+ ((cwd / "scala.lock.json") -> lockContent)
+  val fileNames = pendingFiles.map(_._1.fileName.toString)
   for {
-    _ <- errln("")
-    _ <- errln(
-      s"${C.bold}Initializing scala-cli-nix project: ${C.green}$pname${C.reset}"
-    )
-    _ <- errln("")
-    scalaCli <- resolveScalaCli
-    scalaCliNixUrl <- resolveScalaCliNixUrl(ref)
-    targets <- listTargets(scalaCli, inputs)
-    isCross = targets.sizeIs > 1
-    derivation <- prepareDerivation(isCross)
-    flake <- prepareFlake(isCross, scalaCliNixUrl)
-    _ <- errln("")
-    lockContent <- computeLock(inputs, sourceRoot = None)
-    pendingFiles =
-      derivation._1 ++ flake._1 ++ List(
-        (cwd / "scala.lock.json") -> lockContent
-      )
-    fileNames = derivation._2 ++ flake._2 ++ List("scala.lock.json")
     _ <- step("Writing files...")
     _ <- pendingFiles.traverse_ { case (path, content) =>
       writeFile(path, content)
@@ -1957,7 +2062,7 @@ private def doInit(
     _ <- errln("")
     isGit <- execCode("git", "rev-parse", "--is-inside-work-tree")
     _ <-
-      if (isGit == 0 && fileNames.nonEmpty)
+      if (isGit == 0)
         step("Staging generated files...") *>
           exec("git", ("add" :: fileNames)*).void *>
           success(s"Staged ${C.bold}${fileNames.mkString(" ")}${C.reset}")
@@ -1968,6 +2073,71 @@ private def doInit(
     )
   } yield ExitCode.Success
 }
+
+private def initBanner(pname: String): IO[Unit] =
+  errln("") *>
+    errln(
+      s"${C.bold}Initializing scala-cli-nix project: ${C.green}$pname${C.reset}"
+    ) *>
+    errln("")
+
+private def doInit(
+    cwd: Path,
+    inputs: List[String],
+    ref: Option[String]
+): IO[ExitCode] = withHashCache {
+  val pname = cwd.fileName.toString
+  for {
+    _ <- initBanner(pname)
+    scalaCli <- resolveScalaCli
+    scalaCliNixUrl <- resolveScalaCliNixUrl(ref)
+    targets <- listTargets(scalaCli, inputs)
+    scaffold = scalaCliInitScaffold(pname, isCross = targets.sizeIs > 1)
+    scaffoldFiles <- prepareInitFiles(cwd, scaffold, scalaCliNixUrl)
+    _ <- errln("")
+    lockContent <- computeLock(inputs, sourceRoot = None)
+    code <- writeInitFiles(cwd, scaffoldFiles, lockContent)
+  } yield code
+}
+
+/** `init` for an sbt build: the `lock-sbt` pipeline, then a derivation shaped
+  * after the build's runnable modules. Unlike the scala-cli path, the manifest
+  * (which compiles the project) has to run before anything is scaffolded,
+  * because only it knows which modules have a main class. `repos` come from
+  * `init --repository` / `--no-default-repositories`, as for `lock-sbt`.
+  * `--scan-key`s aren't taken here; `scn lock-sbt --scan-key` adds them and
+  * rewrites the lockfile in place.
+  */
+private def doInitSbt(
+    cwd: Path,
+    ref: Option[String],
+    repos: Repos
+): IO[ExitCode] =
+  withHashCache {
+    given Repos = repos
+    val pname = cwd.fileName.toString
+    for {
+      _ <- initBanner(pname)
+      scalaCliNixUrl <- resolveScalaCliNixUrl(ref)
+      _ <- info(s"Found ${C.bold}build.sbt${C.reset}, locking as an sbt build.")
+      _ <- step("Reading the sbt build...")
+      manifest <- runSbtManifest(cwd, scanKeys = Nil)
+      code <- sbtInitScaffold(
+        pname,
+        manifest.modules.map(_.id),
+        manifest.modules.filter(_.mainClass.isDefined).map(_.id)
+      ) match {
+        case Left(msg)       => error(msg).as(ExitCode.Error)
+        case Right(scaffold) =>
+          for {
+            lockContent <- computeSbtLock(manifest, scanKeys = Nil)
+            _ <- errln("")
+            scaffoldFiles <- prepareInitFiles(cwd, scaffold, scalaCliNixUrl)
+            code <- writeInitFiles(cwd, scaffoldFiles, lockContent)
+          } yield code
+      }
+    } yield code
+  }
 
 /** GitHub-URL flavoured `init`. Resolves the URL to a pinned commit + tarball,
   * writes a fetchFromGitHub-shaped `derivation.nix` next to a freshly-locked
@@ -4000,7 +4170,7 @@ object ScalaCliNix extends CommandsEntryPoint {
   private object InitCommand extends Command[InitOptions] {
     override def name: String = "init"
     override def run(options: InitOptions, args: RemainingArgs): Unit =
-      runIO(init(args.remaining.toList, options.ref))
+      runIO(init(args.remaining.toList, options))
   }
 
   private object LockCommand extends Command[LockOptions] {

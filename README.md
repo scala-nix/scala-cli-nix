@@ -114,10 +114,13 @@ Projects built by sbt rather than scala-cli use `lock-sbt` and `buildSbtApp`. Th
 
 ```bash
 cd my-sbt-project
-scn lock-sbt
+scn init       # first time: scala.lock.json + derivation.nix + flake.nix
+scn lock-sbt   # afterwards: refresh scala.lock.json
 ```
 
-This asks sbt what the build looks like — modules, Scala versions, main classes, sources, dependencies, plugins — and writes a `scala.lock.json` with `kind = "sbt"`. Note that it compiles the project once, since sbt's `Compile / mainClass` is a task rather than a setting.
+`scn init` picks the sbt path when the directory has a `build.sbt` and no inputs are passed. It writes `buildSbtApp` (with `module` set when the build has several projects but one main class) or `buildSbtApps` (when several projects have one), and the generated flake's devShell carries `sbt`. A build with no main class anywhere is rejected, since there is nothing to run. Extra repositories go on `init` as on `lock-sbt` (`scn init --repository https://artifactory.example/maven`, plus `--no-default-repositories` to skip Maven Central). For `--scan-key`, run `scn lock-sbt` with it after `init`. On an existing sbt lockfile, `scn init` just runs `lock-sbt`, passing the repository flags along.
+
+`lock-sbt` asks sbt what the build looks like — modules, Scala versions, main classes, sources, dependencies, plugins — and writes a `scala.lock.json` with `kind = "sbt"`. Note that it compiles the project once, since sbt's `Compile / mainClass` is a task rather than a setting.
 
 Both sbt 1 and sbt 2 are supported (verified against 1.10.7 and 2.1.0).
 
@@ -188,7 +191,7 @@ The sbt installation is split out into two derivations keyed only on `(sbtVersio
 ### Limitations
 
 - Source generators that call external tools or fetch at generation time (without exposing a `Seq[ModuleID]` key for `--scan-key`) won't work in the sandbox; self-contained ones do.
-- `scn init` doesn't scaffold sbt projects yet — write `derivation.nix` by hand.
+- `scn init <github-url>` only handles scala-cli projects; external sbt builds need `derivation.nix` written by hand.
 
 ## GraalVM native image
 

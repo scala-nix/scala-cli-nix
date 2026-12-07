@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
-- **Scope:** `scn lock-sbt`, lockfile `version = 9` (`kind = "sbt"`), `buildSbtApp` / `buildSbtApps` in [lib.nix](../../lib.nix), CLI implementation in [cli/scala-cli-nix.scala](../../cli/scala-cli-nix.scala)
+- **Scope:** `scn lock-sbt`, `scn init` for sbt builds, lockfile `version = 9` (`kind = "sbt"`), `buildSbtApp` / `buildSbtApps` in [lib.nix](../../lib.nix), CLI implementation in [cli/scala-cli-nix.scala](../../cli/scala-cli-nix.scala)
 
 ---
 
@@ -174,6 +174,24 @@ In `computeSbtLock`, resolve each module's main scope, each custom configuration
 
 ---
 
+### D8. Scaffold sbt projects from `scn init`, shaped by the manifest
+
+**Decision:** A bare `scn init` in a directory with a `build.sbt` takes an sbt path: it runs the `lock-sbt` pipeline (`runSbtManifest` + `computeSbtLock`) and then writes `derivation.nix` and `flake.nix` around the lockfile. The builder is chosen from the modules that have a `Compile / mainClass`:
+
+- exactly one → `buildSbtApp`, with `module = "<id>"` only when the lockfile holds more than one module (sbt's synthesized aggregate root counts, so most multi-project builds need it);
+- several → `buildSbtApps`, so the flake exposes `packages.<system>.<id>` and no default;
+- none → fail with the module list and the `Compile / mainClass` fix, writing nothing.
+
+The generated flake is the scala-cli one with `pkgs.sbt` in the devShell. `init` accepts `--repository` / `--no-default-repositories` and hands them to the lock as `Repos`, like `lock-sbt`. When `scala.lock.json` already exists, `init` dispatches on its `kind` and re-runs `lock-sbt` (with the same repository flags) for `"sbt"`. `--scan-key` stays on `lock-sbt` only.
+
+**Rationale:**
+- Only the manifest knows which modules are runnable, so unlike the scala-cli path the lock has to run *before* scaffolding. It compiles the project once, which `lock-sbt` does anyway.
+- Choosing the builder from the build's shape avoids generating a `derivation.nix` that throws on evaluation (`buildSbtApp` without `module` on a multi-module lockfile, or on a module with no main class).
+- Repository flags have to be on `init` itself. If they only lived on `lock-sbt`, a build behind a private repository would have to be locked first, and the existing lockfile would then make `init` re-lock instead of scaffolding.
+- Scan keys need knowledge of the build's plugins that a first-time user doesn't have yet, so they stay a follow-up `lock-sbt --scan-key` step. The keys persist in the lockfile, so later `init` or `lock-sbt` runs keep them.
+
+---
+
 ## Lockfile Schema (`version = 9`, `kind = "sbt"`)
 
 ```json
@@ -241,4 +259,4 @@ In `computeSbtLock`, resolve each module's main scope, each custom configuration
 ### Known Limitations & Next Steps
 - **Module dependencies still re-resolve externally:** Normal module `libraryDependencies` are still re-resolved by Coursier from declared `ModuleID`s in `computeSbtLock`. Extending D3's approach — locking normal modules directly from each project's `update` `UpdateReport` (`ModuleReport.artifacts`) — would eliminate custom `resolvers` duplication (`--repository`), classifier gaps, and any remaining drift between sbt's `update` and `lock-sbt`.
 - **Task-time downloads without a `Seq[ModuleID]` key:** Plugins that download tools or artifacts internally without exposing a `Seq[ModuleID]` key (e.g. `scalafmt` reading `.scalafmt.conf` or `protoc`) are not covered by `--scan-key`; supporting them generally would require capturing Coursier cache additions from a lock-time sbt task run.
-- **`scn init` scaffolding:** `scn init` does not yet scaffold `derivation.nix` for sbt projects.
+- **`scn init <github-url>` for sbt:** local sbt projects are scaffolded (D8), but the GitHub-URL flavour of `init` still only handles scala-cli projects; an external sbt build needs its `derivation.nix` written by hand.

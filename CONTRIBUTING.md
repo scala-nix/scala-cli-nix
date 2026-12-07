@@ -280,6 +280,18 @@ Scaffolds a new project:
 
 The generated flake uses the overlay pattern so consumers just do `pkgs.callPackage ./derivation.nix {}`.
 
+If `scala.lock.json` already exists, `init` re-locks instead of scaffolding, dispatching on the lockfile's `kind`: `lock-sbt` for `"sbt"`, `lock` otherwise.
+
+#### sbt projects
+
+A bare `init` (no positional inputs) in a directory with a `build.sbt` takes the sbt path (`doInitSbt`). It runs the same `runSbtManifest` + `computeSbtLock` pipeline as `lock-sbt`. `init --repository` / `--no-default-repositories` become its `Repos`, exactly as on `lock-sbt`, and are also forwarded when `init` falls through to `lock-sbt` on an existing sbt lockfile. On the scala-cli and GitHub-URL paths they're ignored with a warning, since scala-cli projects declare repositories with `//> using repository`. Scan keys aren't taken: users who need them re-run `lock-sbt --scan-key`. Unlike the scala-cli path, the manifest has to run *before* anything is scaffolded, because only it knows which modules have a main class. `sbtInitScaffold` picks the builder:
+
+- one runnable module → `buildSbtApp`, with `module = "<id>"` only when the lockfile holds more than one module (sbt's synthesized aggregate root counts);
+- several → `buildSbtApps`, so the flake exposes `packages.<system>.<id>` and no default;
+- none → an error naming the modules, since neither builder can package a library as an app.
+
+The flake and existing-flake instructions are shared with the scala-cli path (`InitScaffold`, `prepareInitFiles`, `renderInitFlake`); the only difference is the devShell, which gets `pkgs.sbt` instead of `pkgs.scala-cli`.
+
 #### `--ref`
 
 `init --ref <value>` pins the generated `scala-cli-nix.url`. The value is auto-classified: a 40-char lowercase hex string becomes `?rev=<value>`, anything else becomes `?ref=<value>`. Empty or omitted leaves the URL bare (`github:scala-nix/scala-cli-nix`, floating on default branch). Useful when scaffolding against a feature branch or a known-good rev.
@@ -471,7 +483,7 @@ These cost real time and are worth not rediscovering:
 
 - Unmanaged (`lib/`) jars aren't locked.
 - Source generators that invoke external tools, or fetch at generation time, won't work in the sandbox. Self-contained ones (like `BuildInfoPlugin`) do.
-- `scn init` doesn't scaffold sbt projects yet — write `derivation.nix` by hand (see `examples/sbt-multi/derivation.nix`).
+- `scn init <github-url>` only scaffolds scala-cli projects; an external sbt build needs its `derivation.nix` written by hand (see `examples/sbt-multi/derivation.nix`).
 - The toolchain derivations aren't reachable as flake outputs, so a public substituter only has them if some build that used them pushed them. Exposing them as packages would let CI cache them once across projects.
 
 ## Development
