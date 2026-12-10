@@ -108,6 +108,95 @@ scala-cli-nix.buildCoursierApp {
 
 The result is a small shell wrapper at `$out/bin/<pname>` that runs `java -cp ... <mainClass>`. No scala-cli compile step, no Coursier cache layout — just `pkgs.fetchurl` per JAR and a wrapper script.
 
+## sbt projects
+
+Projects built by sbt rather than scala-cli use `lock-sbt` and `buildSbtApp`. The approach differs from the other paths: instead of driving the compiler ourselves, **real sbt runs inside the Nix sandbox**, on the version your `project/build.properties` names, against a locked offline installation of sbt itself.
+
+```bash
+cd my-sbt-project
+scn init       # first time: scala.lock.json + derivation.nix + flake.nix
+scn lock-sbt   # afterwards: refresh scala.lock.json
+```
+
+`scn init` picks the sbt path when the directory has a `build.sbt` and no inputs are passed. It writes `buildSbtApp` (with `module` set when the build has several projects but one main class) or `buildSbtApps` (when several projects have one), and the generated flake's devShell carries `sbt`. A build with no main class anywhere is rejected, since there is nothing to run. Extra repositories go on `init` as on `lock-sbt` (`scn init --repository https://artifactory.example/maven`, plus `--no-default-repositories` to skip Maven Central). For `--scan-key`, run `scn lock-sbt` with it after `init`. On an existing sbt lockfile, `scn init` just runs `lock-sbt`, passing the repository flags along.
+
+`lock-sbt` asks sbt what the build looks like — modules, Scala versions, main classes, sources, dependencies, plugins — and writes a `scala.lock.json` with `kind = "sbt"`. Note that it compiles the project once, since sbt's `Compile / mainClass` is a task rather than a setting.
+
+Both sbt 1 and sbt 2 are supported (verified against 1.10.7 and 2.1.0).
+
+On the Nix side:
+
+```nix
+{ scala-cli-nix }:
+
+scala-cli-nix.buildSbtApp {
+  pname = "my-app";
+  version = "0.1.0";
+  src = ./.;
+  lockFile = ./scala.lock.json;
+}
+```
+
+### Multi-module builds
+
+Each sbt subproject is locked separately. Pass `module` to pick which one to build:
+
+```nix
+scala-cli-nix.buildSbtApp {
+  pname = "my-app";
+  version = "0.1.0";
+  src = ./.;
+  module = "app";        # an sbt project id
+  lockFile = ./scala.lock.json;
+  # Optional: extra source directories for codegen inputs (e.g. .smithy, .proto)
+  # extraSourceDirs = [ "modules/lsp/src/main/smithy" ];
+  # Optional: modules the build needs without `dependsOn` reaching them (see below)
+  # extraModules = [ "frontend" ];
+}
+```
+
+The build packages `app` *and* every module it `dependsOn`, transitively, and puts all of their jars on the runtime classpath. The library part of that classpath is sbt's own `app / Runtime / fullClasspath`, read inside the sandbox, so eviction, `excludeDependencies` and `dependencyOverrides` apply exactly as in `sbt stage`. The lockfile only fills the offline cache. `module` may be omitted only when the lockfile has exactly one module — and note that sbt synthesizes an aggregate root project for builds whose `build.sbt` doesn't define one, so a two-module build usually locks as three.
+
+A module the build reaches some other way than `dependsOn` is not in that closure, so its `update` fails offline. One case is a Scala.js project whose linked output a JVM module's resource generator copies into its jar. Name it in `extraModules`. Its dependencies, and those of the modules it `dependsOn`, go into the offline cache. It is not packaged and not put on the runtime classpath.
+
+`buildSbtApps` builds every module that has a main class, returning an attrset keyed by project id:
+
+```nix
+# Returns: { app = <derivation>; cli = <derivation>; }
+scala-cli-nix.buildSbtApps { pname = "my-app"; version = "0.1.0"; src = ./.; lockFile = ./scala.lock.json; }
+```
+
+### Tests
+
+A module's test scope is exposed as `passthru.tests.test` and runs `<module>/test` offline in the sandbox, so `collectChecks` picks it up alongside the scala-cli examples:
+
+```nix
+checks.${system} = scala-cli-nix.collectChecks self.packages.${system};
+```
+
+### Plugins
+
+`project/plugins.sbt` is locked too: resolved plugin artifacts are read directly from sbt's meta-build report (`ModuleReport.artifacts`), so plugins (including custom plugin resolvers and multi-configuration plugin versions) work in the sandbox. Source-generating plugins run there as well — `examples/sbt-multi` uses `sbt-buildinfo`, whose generated sources are compiled inside the sandbox like any other. If a codegen plugin reads inputs outside `unmanagedSources` / `unmanagedResourceDirectories` (such as `src/main/smithy` or `src/main/protobuf`), pass those directories via `extraSourceDirs`.
+
+#### Plugins that resolve dependencies at task time
+
+Some plugins run a dependency resolution of their own while a task runs, outside any module's `update`. smithy4s does: `smithy4sAllDependenciesAsJars` resolves a synthetic module built from the `% Smithy4s` dependencies and the smithy4s deps listed in jar manifests. The module locks never see those artifacts, so the sandbox build fails with a download error. Name the key that holds the coordinates:
+
+```bash
+scn lock-sbt --scan-key 'Compile / smithy4sAllExternalDependencies'
+```
+
+The key is written as in `build.sbt`, without a project, and must hold a `Seq[ModuleID]`. A key `build.sbt` declares itself has to come in through a plugin's `autoImport` (a `project/*.scala` `AutoPlugin`), since lock-sbt reads it from a `.sbt` file of its own. It is read in every project that defines it. The coordinates are resolved together *and* each on its own, and the union is locked under `extraDependencies`, because a plugin may resolve each one separately and get a lower version of a shared library than a joint resolution would. sbt-scalajs does this with its linker (`Seq("org.scala-js" %% "scalajs-linker" % scalaJSVersion)`). The union goes into the sandbox's Coursier cache but never onto a runtime classpath. `--scan-key` is repeatable. The keys are recorded in the lockfile (`scanKeys`), so a later `scn lock-sbt` without the flag scans the same ones again; pass `--clear-scan-keys` to reset them.
+
+### Caching
+
+The sbt installation is split out into two derivations keyed only on `(sbtVersion, scalaBootVersion)` and the locked sbt-side artifact hashes. Nothing project-specific goes into them, so two projects on the same sbt and Scala versions share the exact same store paths, and editing your own source code never rebuilds them.
+
+### Limitations
+
+- Source generators that call external tools or fetch at generation time (without exposing a `Seq[ModuleID]` key for `--scan-key`) won't work in the sandbox; self-contained ones do.
+- `scn init <github-url>` only handles scala-cli projects; external sbt builds need `derivation.nix` written by hand.
+
 ## GraalVM native image
 
 JVM targets can be built as a single statically-linkable binary via GraalVM native-image. Pass `nativeImage = true`:

@@ -12,6 +12,7 @@
 import cats.effect.ExitCode
 import cats.effect.IO
 import cats.effect.Ref
+import cats.effect.syntax.all.*
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import caseapp.*
@@ -98,7 +99,127 @@ case class CoursierAppLock(
     dependencies: List[ArtifactEntry]
 ) derives Codec.AsObject
 
-// --- JSON model (scala-cli export, only the fields we use) ---
+/** Test scope of one sbt module. Separate from the module's main scope because
+  * the test sources only need to enter the filtered source tree for the test
+  * derivation, and the test-only dependencies only need to be in the Coursier
+  * cache there.
+  */
+case class SbtTestLock(
+    sources: List[String],
+    resourceDirs: List[String],
+    libraryDependencies: List[ArtifactEntry]
+) derives Codec.AsObject
+
+/** One sbt subproject. Even a single-project build gets exactly one entry here
+  * (keyed by its sbt project id), mirroring how the scala-cli path always uses
+  * a `targets` map.
+  *
+  * `packageBin` is `Compile / packageBin / artifactPath` relative to the build
+  * root. Taking it from sbt rather than globbing `target/scala-*` after the
+  * fact is what makes multi-module builds work: each module's jar is named
+  * exactly, so we can collect several without ambiguity.
+  *
+  * `internalDependencies` is the *transitive* closure of sbt projects this one
+  * `dependsOn`, excluding itself. Those modules have to be packaged too — only
+  * their jars carry their compiled classes — and they go on the runtime
+  * classpath alongside this module's own.
+  */
+case class SbtModuleLock(
+    scalaVersion: String,
+    mainClass: Option[String],
+    packageBin: String,
+    internalDependencies: List[String],
+    libraryDependencies: List[ArtifactEntry],
+    test: Option[SbtTestLock]
+) derives Codec.AsObject
+
+/** One file in sbt's boot directory: where the launcher wants it (`path`,
+  * relative to the boot root) and which Maven artifact supplies those bytes.
+  *
+  * The indirection exists because the launcher does not lay its boot directory
+  * out the way Maven names things, and the two sbt generations disagree about
+  * how: sbt 1's `lib/` holds *unversioned* `scala-compiler.jar`,
+  * `scala-library.jar` and `scala-reflect.jar` next to a versioned
+  * `scala-xml_2.12-<v>.jar`, while sbt 2's holds versioned Scala 3 names
+  * (`scala3-compiler_3-<v>.jar`, `tasty-core_3-<v>.jar`, ...) next to an
+  * unversioned `scala-library.jar`. Reconstructing either from coordinates is
+  * guesswork, so `lock-sbt` asks the launcher for its actual file list and
+  * recovers each file's origin by matching content hashes against the resolved
+  * artifacts.
+  */
+case class SbtBootFile(path: String, url: String, sha256: String)
+    derives Codec.AsObject
+
+/** Toolchain half of an sbt lockfile: everything needed to run real sbt offline
+  * inside the Nix sandbox. Deliberately carries nothing project-specific, so
+  * that two projects on the same sbt + Scala versions share these exact Nix
+  * store paths.
+  *
+  * Two distinct groupings, and the split matters:
+  *   - `bootFiles`: exactly the files the launcher keeps in its boot directory,
+  *     at exactly the paths it keeps them. Only resolved winners end up here —
+  *     a single evicted or duplicate-artifactId jar in that directory makes
+  *     sbt-launch die with sbt#4955.
+  *   - `bootCoursierCache`: the *full* transitive set of the
+  *     `org.scala-sbt:sbt:<sbtVersion>` resolution (JARs + POMs, including
+  *     parent POMs, imported BOMs and evicted versions). This populates
+  *     COURSIER_CACHE so sbt's own resolution succeeds offline at update time.
+  *     It also covers the meta-build: `project/` is compiled by sbt's own Scala
+  *     toolchain, whose compiler and compiler bridge fall out of this same
+  *     resolution.
+  *
+  * `scalaInstance` and `compilerBridge` are full transitive sets with their
+  * POMs, unioned across every distinct Scala version used by the build's
+  * modules *and* sbt's own `scalaBootVersion` — so a build whose modules
+  * disagree on `scalaVersion`, or disagree with sbt's own Scala, still resolves
+  * offline.
+  *
+  * `launcherJar` is `org.scala-sbt:sbt-launch:<sbtVersion>`, which we exec
+  * directly: nixpkgs' `sbt` is bundled with one specific Scala bootstrap
+  * version and reaches for the network whenever a project's `sbt.version`
+  * points elsewhere.
+  */
+case class SbtToolchainLock(
+    sbtVersion: String,
+    scalaBootVersion: String,
+    launcherJar: ArtifactEntry,
+    bootFiles: List[SbtBootFile],
+    bootCoursierCache: List[ArtifactEntry],
+    scalaInstance: List[ArtifactEntry],
+    compilerBridge: List[ArtifactEntry]
+) derives Codec.AsObject
+
+/** Lockfile shape for the `lock-sbt` path, discriminated by `kind = "sbt"`.
+  *
+  * There is no `targets` map: an sbt build picks its own platform and Scala
+  * version from `build.sbt`, so there is nothing for us to cross-build over.
+  * `modules` takes its place, keyed by sbt project id.
+  *
+  * `sources` and `resourceDirs` are the *union* of every module's main scope,
+  * because sbt loads and may compile the whole build even when asked for one
+  * module. Test sources stay per-module under `modules.<id>.test`.
+  *
+  * `pluginDependencies` is the meta-build's plugin closure (empty when the
+  * project has no `project/plugins.sbt`). It is project-specific, so it sits
+  * here rather than in `sbt` where it would break toolchain sharing.
+  *
+  * `extraDependencies` is the resolved closure of what the `scanKeys` held
+  * (`lock-sbt --scan-key`): artifacts a plugin resolves at task time, outside
+  * any module's `update`. They go into the sandbox's Coursier cache but never
+  * onto an app's runtime classpath. `scanKeys` is recorded so that a later
+  * `lock-sbt` without `--scan-key` scans the same keys again.
+  */
+case class SbtLockFile(
+    version: Int,
+    kind: String,
+    sources: List[String],
+    resourceDirs: List[String],
+    modules: Map[String, SbtModuleLock],
+    pluginDependencies: List[ArtifactEntry],
+    scanKeys: List[String],
+    extraDependencies: List[ArtifactEntry],
+    sbt: SbtToolchainLock
+) derives Codec.AsObject
 
 case class ExportArtifactId(fullName: String) derives Decoder
 
@@ -350,10 +471,11 @@ def absolutePath(s: String): IO[Path] = {
   * true (set by `--no-default-repositories` on `lock-coords`); we only add the
   * non-default repos otherwise.
   *
-  * When `noDefaults = true`, `urls` replaces the full repository list (ivy2Local
-  * + Maven Central are not included), so all artifacts must be reachable from
-  * the explicitly-listed repos. Useful when everything is mirrored in a private
-  * Artifactory/Nexus instance and Maven Central should not be contacted.
+  * When `noDefaults = true`, `urls` replaces the full repository list
+  * (ivy2Local + Maven Central are not included), so all artifacts must be
+  * reachable from the explicitly-listed repos. Useful when everything is
+  * mirrored in a private Artifactory/Nexus instance and Maven Central should
+  * not be contacted.
   *
   * Credentials are loaded by Coursier itself from
   * `~/.config/coursier/credentials.properties` (and `COURSIER_CREDENTIALS` /
@@ -426,6 +548,11 @@ def fetchArtifactsForced(
 val cacheDir: File = Cache.create().getLocation()
 val cachePath: Path = Path.fromNioPath(cacheDir.toPath)
 
+def cachePathForUrlIn(root: Path, url: String): Path = {
+  val relative = url.replaceFirst("://", "/").replace("+", "%2B")
+  root / relative
+}
+
 def cacheFileForUrl(url: String): File = {
   val relative = url.replaceFirst("://", "/").replace("+", "%2B")
   File(cacheDir, relative)
@@ -434,19 +561,90 @@ def cacheFileForUrl(url: String): File = {
 def cachePathForUrl(url: String): Path =
   Path.fromNioPath(cacheFileForUrl(url).toPath)
 
-def findPomForJar(jarUrl: String): IO[Option[Path]] = {
-  val directPom = cachePathForUrl(jarUrl.stripSuffix(".jar") + ".pom")
-  Files[IO].exists(directPom).flatMap {
-    case true  => IO.pure(Some(directPom))
-    case false =>
-      // Classifier JAR: .../artifactId/version/artifactId-version-classifier.jar
-      val jarFile = cacheFileForUrl(jarUrl)
-      val dir = jarFile.getParentFile
-      val version = dir.getName
-      val artifactId = dir.getParentFile.getName
-      val basePom =
-        Path.fromNioPath(File(dir, s"$artifactId-$version.pom").toPath)
-      Files[IO].exists(basePom).map(Option.when(_)(basePom))
+private def existingCachePath(url: String, root: Path): IO[Option[Path]] = {
+  val primary = cachePathForUrlIn(root, url)
+  Files[IO].exists(primary).flatMap {
+    case true                       => IO.pure(Some(primary))
+    case false if root != cachePath =>
+      val fallback = cachePathForUrlIn(cachePath, url)
+      Files[IO].exists(fallback).map(Option.when(_)(fallback))
+    case false => IO.pure(None)
+  }
+}
+
+def findPomForJarIn(jarUrl: String, root: Path): IO[Option[Path]] =
+  if (!jarUrl.endsWith(".jar")) IO.pure(None)
+  else {
+    val directPomUrl = jarUrl.stripSuffix(".jar") + ".pom"
+    existingCachePath(directPomUrl, root).flatMap {
+      case some @ Some(_) => IO.pure(some)
+      case None           =>
+        // Classifier JAR: .../artifactId/version/artifactId-version-classifier.jar
+        val jarPath = cachePathForUrlIn(root, jarUrl)
+        val candidate = for {
+          dir <- jarPath.parent
+          artifactDir <- dir.parent
+          version = dir.fileName.toString
+          artifactId = artifactDir.fileName.toString
+        } yield (dir / s"$artifactId-$version.pom", s"$artifactId-$version.pom")
+        candidate match {
+          case None                     => IO.pure(None)
+          case Some((basePom, pomName)) =>
+            Files[IO].exists(basePom).flatMap {
+              case true                       => IO.pure(Some(basePom))
+              case false if root != cachePath =>
+                cachePathForUrl(jarUrl).parent match {
+                  case None              => IO.pure(None)
+                  case Some(fallbackDir) =>
+                    val fallbackBase = fallbackDir / pomName
+                    Files[IO]
+                      .exists(fallbackBase)
+                      .map(Option.when(_)(fallbackBase))
+                }
+              case false => IO.pure(None)
+            }
+        }
+    }
+  }
+
+def findPomForJar(jarUrl: String): IO[Option[Path]] =
+  findPomForJarIn(jarUrl, cachePath)
+
+/** Derive the sibling Ivy descriptor URL for an Ivy-layout JAR URL
+  * (`.../<rev>/jars/<name>.jar` -> `.../<rev>/ivys/ivy.xml`).
+  */
+def ivyXmlUrlForJar(jarUrl: String): Option[String] = {
+  val idx = jarUrl.lastIndexOf("/jars/")
+  if (idx < 0 || !jarUrl.endsWith(".jar")) None
+  else Some(jarUrl.substring(0, idx) + "/ivys/ivy.xml")
+}
+
+def findIvyXmlForJarIn(jarUrl: String, root: Path): IO[Option[(String, Path)]] =
+  ivyXmlUrlForJar(jarUrl) match {
+    case None         => IO.pure(None)
+    case Some(ivyUrl) =>
+      existingCachePath(ivyUrl, root).map(_.map(p => (ivyUrl, p)))
+  }
+
+/** Map a local file inside a Coursier cache root back to its `http://` or
+  * `https://` URL. Returns `None` if `file` lies outside `root` or is not under
+  * an HTTP(S) protocol directory (e.g. `file://` local artifacts).
+  */
+def urlForCachePathIn(root: Path, file: Path): Option[String] = {
+  val prefix = root.toString.stripSuffix("/") + "/"
+  val fileStr = file.toString
+  if (!fileStr.startsWith(prefix)) None
+  else {
+    val relative = fileStr.stripPrefix(prefix)
+    val slash = relative.indexOf('/')
+    if (slash <= 0) None
+    else {
+      val proto = relative.substring(0, slash)
+      val rest = relative.substring(slash + 1).replace("%2B", "+")
+      Option.when((proto == "https" || proto == "http") && rest.nonEmpty)(
+        s"$proto://$rest"
+      )
+    }
   }
 }
 
@@ -563,7 +761,8 @@ def repoBaseForPom(pomPath: Path, pomUrl: String): IO[String] =
   */
 def collectAccumulatedProperties(
     pomPath: Path,
-    repoBase: String
+    repoBase: String,
+    root: Path = cachePath
 ): IO[Map[String, String]] = {
   def loop(
       current: Path,
@@ -576,11 +775,10 @@ def collectAccumulatedProperties(
         case Some((g, a, v)) if repoBase.nonEmpty =>
           val groupPath = g.replace('.', '/')
           val parentUrl = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
-          val parentPath = cachePathForUrl(parentUrl)
-          Files[IO].exists(parentPath).flatMap {
-            case true =>
+          existingCachePath(parentUrl, root).flatMap {
+            case Some(parentPath) =>
               loop(parentPath, acc).map(parentAcc => parentAcc ++ ownProps)
-            case false => IO.pure(acc ++ ownProps)
+            case None => IO.pure(acc ++ ownProps)
           }
         case _ => IO.pure(acc ++ ownProps)
       }
@@ -590,7 +788,8 @@ def collectAccumulatedProperties(
 
 def collectParentPoms(
     pomPath: Path,
-    repoBase: String
+    repoBase: String,
+    root: Path = cachePath
 )(using HashCache): IO[List[ArtifactEntry]] = {
   def loop(current: Path, acc: List[ArtifactEntry]): IO[List[ArtifactEntry]] =
     extractParent(current).flatMap {
@@ -598,13 +797,12 @@ def collectParentPoms(
         val groupPath = groupId.replace('.', '/')
         val url =
           s"$repoBase$groupPath/$artifactId/$version/$artifactId-$version.pom"
-        val parentPomPath = cachePathForUrl(url)
-        Files[IO].exists(parentPomPath).flatMap {
-          case true =>
+        existingCachePath(url, root).flatMap {
+          case Some(parentPomPath) =>
             sha256Base64(parentPomPath).flatMap { hash =>
               loop(parentPomPath, ArtifactEntry(url, hash) :: acc)
             }
-          case false =>
+          case None =>
             IO.pure(acc.reverse)
         }
       case _ =>
@@ -625,7 +823,8 @@ def collectParentPoms(
   */
 private def collectBomCoordsFromChain(
     pomPath: Path,
-    repoBase: String
+    repoBase: String,
+    root: Path = cachePath
 ): IO[List[(String, String, String)]] = {
   def loop(
       current: Path,
@@ -633,17 +832,16 @@ private def collectBomCoordsFromChain(
   ): IO[List[(String, String, String)]] =
     for {
       content <- readFile(current)
-      props <- collectAccumulatedProperties(current, repoBase)
+      props <- collectAccumulatedProperties(current, repoBase, root)
       projectVersion = parsePomVersion(content)
       boms = parseImportedBoms(content, projectVersion, props)
       next <- extractParent(current).flatMap {
         case Some((g, a, v)) if repoBase.nonEmpty =>
           val groupPath = g.replace('.', '/')
           val parentUrl = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
-          val parentPath = cachePathForUrl(parentUrl)
-          Files[IO].exists(parentPath).flatMap {
-            case true  => loop(parentPath, acc ++ boms)
-            case false => IO.pure(acc ++ boms)
+          existingCachePath(parentUrl, root).flatMap {
+            case Some(parentPath) => loop(parentPath, acc ++ boms)
+            case None             => IO.pure(acc ++ boms)
           }
         case _ => IO.pure(acc ++ boms)
       }
@@ -654,11 +852,12 @@ private def collectBomCoordsFromChain(
 def collectImportedBoms(
     pomPath: Path,
     repoBase: String,
-    visited: Set[String] = Set.empty
+    visited: Set[String] = Set.empty,
+    root: Path = cachePath
 )(using HashCache): IO[List[ArtifactEntry]] =
   if (repoBase.isEmpty) IO.pure(Nil)
   else
-    collectBomCoordsFromChain(pomPath, repoBase).flatMap { boms =>
+    collectBomCoordsFromChain(pomPath, repoBase, root).flatMap { boms =>
       boms.distinct
         .foldLeftM((List.empty[ArtifactEntry], visited)) {
           case ((acc, seen), (g, a, v)) =>
@@ -667,19 +866,19 @@ def collectImportedBoms(
             else {
               val groupPath = g.replace('.', '/')
               val url = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
-              val bomPomPath = cachePathForUrl(url)
-              Files[IO].exists(bomPomPath).flatMap {
-                case false => IO.pure((acc, seen + key))
-                case true  =>
+              existingCachePath(url, root).flatMap {
+                case None             => IO.pure((acc, seen + key))
+                case Some(bomPomPath) =>
                   for {
                     hash <- sha256Base64(bomPomPath)
                     bomEntry = ArtifactEntry(url, hash)
-                    parents <- collectParentPoms(bomPomPath, repoBase)
+                    parents <- collectParentPoms(bomPomPath, repoBase, root)
                     nestedSeen = seen + key
                     nested <- collectImportedBoms(
                       bomPomPath,
                       repoBase,
-                      nestedSeen
+                      nestedSeen,
+                      root
                     )
                   } yield (acc ++ (bomEntry :: parents) ++ nested, nestedSeen)
               }
@@ -692,14 +891,85 @@ def collectImportedBoms(
   * tuples for each <dependency> in the POM's <dependencies> section. Excludes
   * deps inside <dependencyManagement>. May include unresolved property
   * placeholders like ${project.version} — caller filters those out.
+  *
+  * A `<dependency>` with no `<version>` inherits it from an ancestor POM's
+  * `<dependencyManagement>`, which this function cannot see. Those are returned
+  * with the empty string as version; the caller resolves them via
+  * `collectAccumulatedDependencyManagement`.
   */
 def parseDeclaredDeps(pomContent: String): List[(String, String, String)] = {
   val root = loadPom(pomContent)
-  (root \ "dependencies" \ "dependency").toList.flatMap(parseGAV(_))
+  (root \ "dependencies" \ "dependency").toList.flatMap { dep =>
+    for {
+      g <- childText(dep, "groupId")
+      a <- childText(dep, "artifactId")
+    } yield (g, a, childText(dep, "version").getOrElse(""))
+  }
 }
 
 def extractDeclaredDeps(pomPath: Path): IO[List[(String, String, String)]] =
   readFile(pomPath).map(parseDeclaredDeps)
+
+/** `(groupId, artifactId) -> version` entries from a POM's own
+  * `<dependencyManagement>`, excluding `<scope>import</scope>` BOMs (those are
+  * handled by `parseImportedBoms` / `collectImportedBoms`).
+  */
+def parseDependencyManagement(
+    pomContent: String,
+    properties: Map[String, String] = Map.empty
+): Map[(String, String), String] = {
+  val root = loadPom(pomContent)
+  val entries = root \ "dependencyManagement" \ "dependencies" \ "dependency"
+  entries.toList.flatMap { dep =>
+    val isImport = childText(dep, "scope").contains("import")
+    if (isImport) Nil
+    else
+      parseGAV(dep).toList.flatMap { (g, a, v) =>
+        val resolved = substituteProperties(v, properties)
+        Option.when(!resolved.contains("$"))(((g, a), resolved))
+      }
+  }.toMap
+}
+
+/** Walk a POM's `<parent>` chain and merge every `<dependencyManagement>`
+  * section into one `(groupId, artifactId) -> version` map, descendants
+  * overriding ancestors.
+  *
+  * This exists because many POMs declare `<dependency>` blocks with no
+  * `<version>` — the version is inherited from an ancestor's
+  * `<dependencyManagement>`. Without this walk those deps are silently dropped
+  * from the lockfile and offline resolution later fails on them (the concrete
+  * case that forced it: `jackson-annotations:2.12.1.pom`, needed by sbt's
+  * lm-coursier on Linux).
+  *
+  * Imported BOMs are deliberately *not* expanded here; `collectImportedBoms`
+  * already walks those.
+  */
+def collectAccumulatedDependencyManagement(
+    pomPath: Path,
+    repoBase: String,
+    root: Path = cachePath
+): IO[Map[(String, String), String]] = {
+  def loop(
+      current: Path,
+      acc: Map[(String, String), String]
+  ): IO[Map[(String, String), String]] =
+    readFile(current).flatMap { content =>
+      val props = parseProperties(content)
+      val own = parseDependencyManagement(content, props)
+      extractParent(current).flatMap {
+        case Some((g, a, v)) if repoBase.nonEmpty =>
+          val groupPath = g.replace('.', '/')
+          val parentUrl = s"$repoBase$groupPath/$a/$v/$a-$v.pom"
+          existingCachePath(parentUrl, root).flatMap {
+            case Some(parentPath) => loop(parentPath, acc).map(_ ++ own)
+            case None             => IO.pure(acc ++ own)
+          }
+        case _ => IO.pure(acc ++ own)
+      }
+    }
+  loop(pomPath, Map.empty)
+}
 
 /** Top-level POM version. Falls back to the parent's <version> when missing
   * (POM inherits the version from its parent).
@@ -736,36 +1006,58 @@ def parseImportedBoms(
 }
 
 /** Walk all resolved POMs to find declared deps and fetch their JAR + POM
-  * individually. This captures evicted versions that scala-cli may try to fetch
-  * during offline resolution.
+  * individually. This captures evicted versions that scala-cli (or sbt's
+  * lm-coursier) may try to fetch during offline resolution.
   *
   * Each declared dep is fetched as its own resolution. Unlike
   * `withTransitive(false)` which fails on some artifacts in the Coursier
   * interface, this works reliably. Failures are tolerated (e.g. for
   * placeholder/marker artifacts).
+  *
+  * Deps declared without a `<version>` get theirs from the accumulated
+  * `<dependencyManagement>` of the POM and its ancestors; see
+  * `collectAccumulatedDependencyManagement`.
   */
 def collectDeclaredPoms(
-    resolvedPomPaths: List[Path],
-    resolvedUrls: Set[String]
+    resolvedPoms: List[(Path, String)],
+    resolvedUrls: Set[String],
+    root: Path = cachePath
 )(using HashCache, Repos): IO[List[ArtifactEntry]] =
-  resolvedPomPaths.flatTraverse(extractDeclaredDeps).flatMap { allDeclared =>
-    val candidates = allDeclared.distinct
-      .filterNot { (_, _, v) => v.contains("$") }
-      // Skip resolved winners (their JAR URL would already appear in resolvedUrls)
-      .filterNot { (g, a, v) =>
-        resolvedUrls.exists { u =>
-          u.contains(s"${g.replace('.', '/')}/$a/$v/")
+  resolvedPoms
+    .flatTraverse { (pomPath, pomUrl) =>
+      for {
+        content <- readFile(pomPath)
+        repoBase <- repoBaseForPom(pomPath, pomUrl)
+        depMgmt <- collectAccumulatedDependencyManagement(
+          pomPath,
+          repoBase,
+          root
+        )
+        declared = parseDeclaredDeps(content)
+        withVersion = declared.flatMap { (g, a, v) =>
+          val resolved = if (v.isEmpty) depMgmt.get((g, a)) else Some(v)
+          resolved.map(rv => (g, a, rv))
+        }
+      } yield withVersion
+    }
+    .flatMap { allDeclared =>
+      val candidates = allDeclared.distinct
+        .filterNot { (_, _, v) => v.contains("$") }
+        // Skip resolved winners (their JAR URL would already appear in resolvedUrls)
+        .filterNot { (g, a, v) =>
+          resolvedUrls.exists { u =>
+            u.contains(s"${g.replace('.', '/')}/$a/$v/")
+          }
+        }
+
+      candidates.flatTraverse { (g, a, v) =>
+        val dep = Dependency.of(g, a, v)
+        fetchArtifacts(dep).attempt.flatMap {
+          case Right(arts) => collectEntriesNoRecurse(arts)
+          case Left(_)     => IO.pure(List.empty[ArtifactEntry])
         }
       }
-
-    candidates.flatTraverse { (g, a, v) =>
-      val dep = Dependency.of(g, a, v)
-      fetchArtifacts(dep).attempt.flatMap {
-        case Right(arts) => collectEntriesNoRecurse(arts)
-        case Left(_)     => IO.pure(List.empty[ArtifactEntry])
-      }
     }
-  }
 
 /** Like collectEntries but does not recursively walk declared deps (avoids
   * infinite loop).
@@ -782,7 +1074,13 @@ def collectEntriesNoRecurse(
         val jarEntry = ArtifactEntry(url, jarHash)
 
         findPomForJar(url).flatMap {
-          case None          => IO.pure(List(jarEntry))
+          case None =>
+            findIvyXmlForJarIn(url, cachePath).flatMap {
+              case None                    => IO.pure(List(jarEntry))
+              case Some((ivyUrl, ivyPath)) =>
+                sha256Base64(ivyPath)
+                  .map(h => List(jarEntry, ArtifactEntry(ivyUrl, h)))
+            }
           case Some(pomPath) =>
             val pomUrl = {
               val direct = url.replaceFirst("\\.jar$", ".pom")
@@ -804,50 +1102,88 @@ def collectEntriesNoRecurse(
     }
     .map(_.distinctBy(_.url).sortBy(_.url))
 
-def collectEntries(
-    artifacts: List[(Artifact, File)]
+/** General entry collector taking `(url, localFile)` pairs directly — used both
+  * by Coursier-fetched `collectEntries` and by sbt plugin reports whose jars
+  * are already sitting in the Coursier cache.
+  */
+def collectEntriesFromFiles(
+    artifacts: List[(String, Path)],
+    root: Path = cachePath,
+    keepDeclaredJars: Boolean = true
 )(using HashCache, Repos): IO[List[ArtifactEntry]] = {
-  val resolved: IO[(List[ArtifactEntry], List[Path])] =
-    artifacts.foldLeftM((List.empty[ArtifactEntry], List.empty[Path])) {
-      case ((entries, poms), (artifact, file)) =>
-        val url = artifact.getUrl
-        val artifactPath = Path.fromNioPath(file.toPath)
+  val resolved: IO[(List[ArtifactEntry], List[(Path, String)])] =
+    artifacts.foldLeftM(
+      (List.empty[ArtifactEntry], List.empty[(Path, String)])
+    ) { case ((entries, poms), (url, artifactPath)) =>
+      sha256Base64(artifactPath).flatMap { jarHash =>
+        val jarEntry = ArtifactEntry(url, jarHash)
 
-        sha256Base64(artifactPath).flatMap { jarHash =>
-          val jarEntry = ArtifactEntry(url, jarHash)
-
-          findPomForJar(url).flatMap {
-            case None          => IO.pure((jarEntry :: entries, poms))
-            case Some(pomPath) =>
-              val pomUrl = {
-                val direct = url.replaceFirst("\\.jar$", ".pom")
-                if (cachePathForUrl(direct).toString == pomPath.toString) direct
-                else urlForCachePath(pomPath)
-              }
-              sha256Base64(pomPath).flatMap { pomHash =>
-                for {
-                  repoBase <- repoBaseForPom(pomPath, pomUrl)
-                  parentEntries <- collectParentPoms(pomPath, repoBase)
-                  bomEntries <- collectImportedBoms(pomPath, repoBase)
-                } yield {
-                  val newEntries =
-                    jarEntry :: ArtifactEntry(
-                      pomUrl,
-                      pomHash
-                    ) :: parentEntries ++ bomEntries ++ entries
-                  (newEntries, pomPath :: poms)
+        findPomForJarIn(url, root).flatMap {
+          case None =>
+            findIvyXmlForJarIn(url, root).flatMap {
+              case None => IO.pure((jarEntry :: entries, poms))
+              case Some((ivyUrl, ivyPath)) =>
+                sha256Base64(ivyPath).map { ivyHash =>
+                  (
+                    jarEntry :: ArtifactEntry(ivyUrl, ivyHash) :: entries,
+                    poms
+                  )
                 }
+            }
+          case Some(pomPath) =>
+            val pomUrl = {
+              val direct = url.replaceFirst("\\.jar$", ".pom")
+              if (
+                cachePathForUrlIn(root, direct).toString == pomPath.toString ||
+                cachePathForUrl(direct).toString == pomPath.toString
+              ) direct
+              else
+                urlForCachePathIn(root, pomPath)
+                  .orElse(urlForCachePathIn(cachePath, pomPath))
+                  .getOrElse(urlForCachePath(pomPath))
+            }
+            sha256Base64(pomPath).flatMap { pomHash =>
+              for {
+                repoBase <- repoBaseForPom(pomPath, pomUrl)
+                parentEntries <- collectParentPoms(pomPath, repoBase, root)
+                bomEntries <- collectImportedBoms(
+                  pomPath,
+                  repoBase,
+                  root = root
+                )
+              } yield {
+                val newEntries =
+                  jarEntry :: ArtifactEntry(
+                    pomUrl,
+                    pomHash
+                  ) :: parentEntries ++ bomEntries ++ entries
+                (newEntries, (pomPath, pomUrl) :: poms)
               }
-          }
+            }
         }
+      }
     }
 
   for {
     (entries, pomPaths) <- resolved
     resolvedUrls = entries.map(_.url).toSet
-    declaredPoms <- collectDeclaredPoms(pomPaths, resolvedUrls)
-  } yield mergeWinnersAndDeclared(entries, declaredPoms)
+    declaredPoms <- collectDeclaredPoms(pomPaths, resolvedUrls, root)
+  } yield {
+    val declared =
+      if (keepDeclaredJars) declaredPoms
+      else declaredPoms.filterNot(isJarUrl)
+    mergeWinnersAndDeclared(entries, declared)
+  }
 }
+
+def collectEntries(
+    artifacts: List[(Artifact, File)]
+)(using HashCache, Repos): IO[List[ArtifactEntry]] =
+  collectEntriesFromFiles(
+    artifacts.map { (artifact, file) =>
+      (artifact.getUrl, Path.fromNioPath(file.toPath))
+    }
+  )
 
 def isJarUrl(e: ArtifactEntry): Boolean = e.url.endsWith(".jar")
 
@@ -962,7 +1298,15 @@ case class LockOptions(
     src: Option[String] = None
 )
 case class InitOptions(
-    ref: Option[String] = None
+    ref: Option[String] = None,
+    @HelpMessage(
+      "sbt builds only: extra Maven repository URL to add to Coursier resolution (e.g. an Artifactory virtual repo), as in `lock-sbt`. Repeatable. scala-cli projects declare theirs with `//> using repository` instead."
+    )
+    repository: List[String] = Nil,
+    @HelpMessage(
+      "sbt builds only: do not include Maven Central (or ivy2Local) in the Coursier resolution, as in `lock-sbt`. All artifacts must be reachable from the --repository URLs."
+    )
+    noDefaultRepositories: Boolean = false
 )
 
 case class LockCoordsOptions(
@@ -999,6 +1343,27 @@ case class LockCoordsOptions(
     output: Option[String] = None
 )
 
+case class LockSbtOptions(
+    @HelpMessage(
+      "Extra Maven repository URL to add to Coursier resolution (e.g. an Artifactory virtual repo). Repeatable. Credentials are loaded from ~/.config/coursier/credentials.properties (or COURSIER_CREDENTIALS / COURSIER_CONFIG_DIR)."
+    )
+    repository: List[String] = Nil,
+    @HelpMessage(
+      "Do not include Maven Central (or ivy2Local) in the Coursier resolution. All artifacts must be reachable from the --repository URLs."
+    )
+    noDefaultRepositories: Boolean = false,
+    @HelpMessage(
+      "An sbt key holding a Seq[ModuleID] that a plugin resolves at task time, outside the modules' `update` (e.g. 'Compile / smithy4sAllExternalDependencies'). Written as in build.sbt, without a project: it is read in every project that defines it, and its resolved artifacts are locked under `extraDependencies`. Repeatable. When omitted, the keys recorded in the existing lockfile are scanned again."
+    )
+    scanKey: List[String] = Nil,
+    @HelpMessage(
+      "Clear any scanKeys persisted in the existing lockfile instead of carrying them forward."
+    )
+    clearScanKeys: Boolean = false,
+    @HelpMessage("Output lockfile path (default: scala.lock.json).")
+    @Name("o")
+    output: Option[String] = None
+)
 case class DedupCacheOptions(
     @HelpMessage("Apply changes without asking for confirmation.")
     @Name("y")
@@ -1385,25 +1750,59 @@ def resolveScalaCliNixUrl(ref: Option[String]): IO[String] = {
 
 def init(
     inputs: List[String],
-    ref: Option[String]
-)(using Client[IO]): IO[ExitCode] =
+    opts: InitOptions
+)(using Client[IO]): IO[ExitCode] = {
+  val ref = opts.ref
+  // `--repository` / `--no-default-repositories` only reach the sbt path:
+  // scala-cli projects declare repositories in their sources, which `lock`
+  // picks up from `export --json`.
+  val repos = Repos(opts.repository.distinct, opts.noDefaultRepositories)
+  val warnUnusedRepos: IO[Unit] =
+    warn(
+      "--repository / --no-default-repositories only apply to sbt builds; ignoring them. " +
+        "scala-cli projects declare repositories with `//> using repository`."
+    ).whenA(opts.repository.nonEmpty || opts.noDefaultRepositories)
   for {
     cwd <- Files[IO].currentWorkingDirectory
-    lockExists <- Files[IO].exists(cwd / "scala.lock.json")
+    lockPath = cwd / "scala.lock.json"
+    lockExists <- Files[IO].exists(lockPath)
+    // Only a bare `init` picks the sbt path: positional inputs are scala-cli
+    // sources or a GitHub URL, whatever else sits in the directory.
+    isSbt <-
+      if (inputs.isEmpty) Files[IO].exists(cwd / "build.sbt")
+      else IO.pure(false)
     result <-
       if (lockExists)
-        info(
-          s"${C.bold}scala.lock.json${C.reset} already exists, running ${C.bold}lock${C.reset} instead."
-        ) *> lock(inputs, sourceRoot = None)
+        readFile(lockPath).flatMap { existing =>
+          lockfileKind(existing) match {
+            case Some("sbt") =>
+              info(
+                s"${C.bold}scala.lock.json${C.reset} already exists, running ${C.bold}lock-sbt${C.reset} instead."
+              ) *> lockSbt(
+                LockSbtOptions(
+                  repository = opts.repository,
+                  noDefaultRepositories = opts.noDefaultRepositories
+                )
+              )
+            case _ =>
+              warnUnusedRepos *> info(
+                s"${C.bold}scala.lock.json${C.reset} already exists, running ${C.bold}lock${C.reset} instead."
+              ) *> lock(inputs, sourceRoot = None)
+          }
+        }
       else
         inputs match {
           case singleUrl :: Nil if looksLikeGitHubUrl(singleUrl) =>
             IO.fromEither(
               parseGitHubUrl(singleUrl)
                 .leftMap(msg => new RuntimeException(msg))
-            ).flatMap(doInitFromGitHub(cwd, _, ref))
+            ).flatMap(repo =>
+              warnUnusedRepos *> doInitFromGitHub(cwd, repo, ref)
+            )
           case _ if inputs.nonEmpty =>
-            doInit(cwd, inputs, ref)
+            warnUnusedRepos *> doInit(cwd, inputs, ref)
+          case _ if isSbt =>
+            doInitSbt(cwd, ref, repos)
           case _ =>
             Files[IO]
               .list(cwd)
@@ -1412,13 +1811,15 @@ def init(
               .toList
               .flatMap { scalaFiles =>
                 if (scalaFiles.isEmpty)
-                  error("No .scala files found in current directory.")
-                    .as(ExitCode.Error)
+                  error(
+                    "No .scala files or build.sbt found in current directory."
+                  ).as(ExitCode.Error)
                 else
-                  doInit(cwd, inputs, ref)
+                  warnUnusedRepos *> doInit(cwd, inputs, ref)
               }
         }
   } yield result
+}
 
 private def looksLikeGitHubUrl(s: String): Boolean = {
   val lower = s.toLowerCase
@@ -1427,41 +1828,163 @@ private def looksLikeGitHubUrl(s: String): Boolean = {
   )
 }
 
-private def doInit(
-    cwd: Path,
-    inputs: List[String],
-    ref: Option[String]
-): IO[ExitCode] = withHashCache {
-  val pname = cwd.fileName.toString
+/** The lockfile's top-level `kind`, if it parses. A lockfile without one is a
+  * scala-cli lockfile, which the caller treats the same as an unreadable one.
+  */
+def lockfileKind(content: String): Option[String] =
+  parseJson(content).toOption.flatMap(_.hcursor.get[String]("kind").toOption)
 
-  def prepareDerivation(
-      isCross: Boolean
-  ): IO[(List[(Path, String)], List[String])] =
+/** What a local `init` scaffolds around its lockfile. The two local flavours
+  * (scala-cli and sbt) differ only in the derivation they write, whether
+  * `callPackage ./derivation.nix` yields one package or an attrset of them, and
+  * which build tool the devShell offers.
+  */
+case class InitScaffold(
+    derivation: String,
+    buildFn: String,
+    returnsAttrset: Boolean,
+    devShellTool: String
+)
+
+def scalaCliInitScaffold(pname: String, isCross: Boolean): InitScaffold = {
+  val buildFn = if (isCross) "buildScalaCliApps" else "buildScalaCliApp"
+  InitScaffold(
+    derivation = s"""{ scala-cli-nix }:
+                    |
+                    |scala-cli-nix.$buildFn {
+                    |  pname = "$pname";
+                    |  version = "0.1.0";
+                    |  src = ./.;
+                    |  lockFile = ./scala.lock.json;
+                    |}
+                    |""".stripMargin,
+    buildFn = buildFn,
+    returnsAttrset = isCross,
+    devShellTool = "scala-cli"
+  )
+}
+
+/** Pick the sbt builder from the build's shape:
+  *   - one runnable module → `buildSbtApp`, naming the `module` only when the
+  *     lockfile has more than one (sbt's synthesized aggregate root counts, so
+  *     a two-project build usually needs it);
+  *   - several → `buildSbtApps`, an attrset keyed by project id.
+  *
+  * A build with no main class anywhere is a library, which the sbt builders
+  * can't package as an app; that's a `Left` with the fix.
+  */
+def sbtInitScaffold(
+    pname: String,
+    moduleIds: List[String],
+    runnable: List[String]
+): Either[String, InitScaffold] = {
+  def scaffold(buildFn: String, moduleLine: String, attrset: Boolean) =
+    InitScaffold(
+      derivation = s"""{ scala-cli-nix }:
+                      |
+                      |scala-cli-nix.$buildFn {
+                      |  pname = "$pname";
+                      |  version = "0.1.0";
+                      |  src = ./.;
+                      |$moduleLine  lockFile = ./scala.lock.json;
+                      |}
+                      |""".stripMargin,
+      buildFn = buildFn,
+      returnsAttrset = attrset,
+      devShellTool = "sbt"
+    )
+  runnable.sorted match {
+    case Nil =>
+      Left(
+        s"No sbt module has a main class (modules: ${moduleIds.sorted.mkString(", ")}). " +
+          """Set `Compile / mainClass := Some("...")` for the app module in build.sbt and run `scn init` again."""
+      )
+    case only :: Nil if moduleIds.sizeIs > 1 =>
+      Right(scaffold("buildSbtApp", s"""  module = "$only";\n""", false))
+    case _ :: Nil =>
+      Right(scaffold("buildSbtApp", "", false))
+    case _ =>
+      Right(scaffold("buildSbtApps", "", true))
+  }
+}
+
+def renderInitFlake(scaffold: InitScaffold, scalaCliNixUrl: String): String = {
+  // An attrset from callPackage (cross scala-cli builds, `buildSbtApps`) becomes
+  // `packages.${system}` as is, e.g. packages.${system}.jvm — no default
+  // package. A single derivation is wrapped as { default = ...; } so
+  // `nix build` works without naming it.
+  val packagesExpr =
+    if (scaffold.returnsAttrset) "pkgs.callPackage ./derivation.nix { }"
+    else "{ default = pkgs.callPackage ./derivation.nix { }; }"
+  s"""|{
+      |  inputs = {
+      |    nixpkgs.url = "github:NixOS/nixpkgs";
+      |    scala-cli-nix.url = "$scalaCliNixUrl";
+      |    scala-cli-nix.inputs.nixpkgs.follows = "nixpkgs";
+      |  };
+      |
+      |  outputs = { self, nixpkgs, scala-cli-nix, ... }:
+      |    let
+      |      forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      |    in {
+      |      packages = forAllSystems (system:
+      |        let
+      |          pkgs = import nixpkgs {
+      |            inherit system;
+      |            overlays = [ scala-cli-nix.overlays.default ];
+      |          };
+      |        in $packagesExpr
+      |      );
+      |
+      |      # Pull `passthru.tests` from every package into checks, so
+      |      # `nix flake check` runs the test scope of each target.
+      |      checks = forAllSystems (system:
+      |        let
+      |          pkgs = import nixpkgs {
+      |            inherit system;
+      |            overlays = [ scala-cli-nix.overlays.default ];
+      |          };
+      |        in pkgs.scala-cli-nix.collectChecks self.packages.$${system}
+      |      );
+      |
+      |      devShells = forAllSystems (system:
+      |        let
+      |          pkgs = import nixpkgs {
+      |            inherit system;
+      |            overlays = [ scala-cli-nix.overlays.default ];
+      |          };
+      |        in {
+      |          default = pkgs.mkShell {
+      |            buildInputs = [
+      |              pkgs.${scaffold.devShellTool}
+      |              pkgs.scala-cli-nix-cli
+      |            ];
+      |          };
+      |        }
+      |      );
+      |    };
+      |}
+      |""".stripMargin
+}
+
+/** Files for `derivation.nix` and `flake.nix`, minus any that already exist. An
+  * existing flake gets printed instructions for wiring the package in instead
+  * of being overwritten; an existing derivation is left alone.
+  */
+private def prepareInitFiles(
+    cwd: Path,
+    scaffold: InitScaffold,
+    scalaCliNixUrl: String
+): IO[List[(Path, String)]] = {
+  val prepareDerivation: IO[List[(Path, String)]] =
     Files[IO].exists(cwd / "derivation.nix").flatMap {
       case true =>
-        warn("derivation.nix already exists, skipping.")
-          .as((Nil, Nil))
+        warn("derivation.nix already exists, skipping.").as(Nil)
       case false =>
-        val buildFn = if (isCross) "buildScalaCliApps" else "buildScalaCliApp"
-        val content =
-          s"""{ scala-cli-nix }:
-             |
-             |scala-cli-nix.$buildFn {
-             |  pname = "$pname";
-             |  version = "0.1.0";
-             |  src = ./.;
-             |  lockFile = ./scala.lock.json;
-             |}
-             |""".stripMargin
-        IO.pure(
-          (List(cwd / "derivation.nix" -> content), List("derivation.nix"))
-        )
+        IO.pure(List(cwd / "derivation.nix" -> scaffold.derivation))
     }
 
-  def prepareFlake(
-      isCross: Boolean,
-      scalaCliNixUrl: String
-  ): IO[(List[(Path, String)], List[String])] =
+  val prepareFlake: IO[List[(Path, String)]] =
     Files[IO].exists(cwd / "flake.nix").flatMap {
       case true =>
         errln("") *>
@@ -1488,8 +2011,8 @@ private def doInit(
           errln(s"  ${C.bold}3.${C.reset} Add the package(s):") *>
           errln("") *>
           errln(
-            if (isCross)
-              s"    ${C.dim}# buildScalaCliApps returns an attrset — flatten into packages:${C.reset}\n" +
+            if (scaffold.returnsAttrset)
+              s"    ${C.dim}# ${scaffold.buildFn} returns an attrset — flatten into packages:${C.reset}\n" +
                 s"    ${C.dim}pkgs.callPackage ./derivation.nix { }${C.reset}"
             else
               s"    ${C.dim}packages.default = pkgs.callPackage ./derivation.nix { };${C.reset}"
@@ -1507,90 +2030,29 @@ private def doInit(
             s"  ${C.bold}5.${C.reset} Add to your devShell (provides ${C.dim}scala-cli-nix${C.reset} and the ${C.dim}scn${C.reset} alias):"
           ) *>
           errln("") *>
-          errln(s"    ${C.dim}pkgs.scala-cli${C.reset}") *>
+          errln(s"    ${C.dim}pkgs.${scaffold.devShellTool}${C.reset}") *>
           errln(s"    ${C.dim}pkgs.scala-cli-nix-cli${C.reset}") *>
-          errln("").as((Nil, Nil))
+          errln("").as(Nil)
       case false =>
-        // For cross projects, flatten the attrset from buildScalaCliApps into named packages
-        // (e.g. packages.${system}.jvm, packages.${system}.native) — no default package.
-        // For cross projects, callPackage returns an attrset { jvm = ...; native = ...; }
-        // which becomes the value of `packages.${system}` directly. For single-target,
-        // wrap it as { default = ...; } so `nix build` works without a target name.
-        val packagesExpr =
-          if (isCross) "pkgs.callPackage ./derivation.nix { }"
-          else "{ default = pkgs.callPackage ./derivation.nix { }; }"
-        val content =
-          s"""|{
-              |  inputs = {
-              |    nixpkgs.url = "github:NixOS/nixpkgs";
-              |    scala-cli-nix.url = "$scalaCliNixUrl";
-              |    scala-cli-nix.inputs.nixpkgs.follows = "nixpkgs";
-              |  };
-              |
-              |  outputs = { self, nixpkgs, scala-cli-nix, ... }:
-              |    let
-              |      forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-darwin" "x86_64-darwin" ];
-              |    in {
-              |      packages = forAllSystems (system:
-              |        let
-              |          pkgs = import nixpkgs {
-              |            inherit system;
-              |            overlays = [ scala-cli-nix.overlays.default ];
-              |          };
-              |        in $packagesExpr
-              |      );
-              |
-              |      # Pull `passthru.tests` from every package into checks, so
-              |      # `nix flake check` runs the test scope of each target.
-              |      checks = forAllSystems (system:
-              |        let
-              |          pkgs = import nixpkgs {
-              |            inherit system;
-              |            overlays = [ scala-cli-nix.overlays.default ];
-              |          };
-              |        in pkgs.scala-cli-nix.collectChecks self.packages.$${system}
-              |      );
-              |
-              |      devShells = forAllSystems (system:
-              |        let
-              |          pkgs = import nixpkgs {
-              |            inherit system;
-              |            overlays = [ scala-cli-nix.overlays.default ];
-              |          };
-              |        in {
-              |          default = pkgs.mkShell {
-              |            buildInputs = [
-              |              pkgs.scala-cli
-              |              pkgs.scala-cli-nix-cli
-              |            ];
-              |          };
-              |        }
-              |      );
-              |    };
-              |}
-              |""".stripMargin
-        IO.pure((List(cwd / "flake.nix" -> content), List("flake.nix")))
+        IO.pure(
+          List(cwd / "flake.nix" -> renderInitFlake(scaffold, scalaCliNixUrl))
+        )
     }
 
+  (prepareDerivation, prepareFlake).mapN(_ ++ _)
+}
+
+/** Write the scaffolded files and the lockfile, then `git add` them when cwd is
+  * in a work tree — an unstaged `flake.nix` is invisible to `nix build`.
+  */
+private def writeInitFiles(
+    cwd: Path,
+    scaffoldFiles: List[(Path, String)],
+    lockContent: String
+): IO[ExitCode] = {
+  val pendingFiles = scaffoldFiles :+ ((cwd / "scala.lock.json") -> lockContent)
+  val fileNames = pendingFiles.map(_._1.fileName.toString)
   for {
-    _ <- errln("")
-    _ <- errln(
-      s"${C.bold}Initializing scala-cli-nix project: ${C.green}$pname${C.reset}"
-    )
-    _ <- errln("")
-    scalaCli <- resolveScalaCli
-    scalaCliNixUrl <- resolveScalaCliNixUrl(ref)
-    targets <- listTargets(scalaCli, inputs)
-    isCross = targets.sizeIs > 1
-    derivation <- prepareDerivation(isCross)
-    flake <- prepareFlake(isCross, scalaCliNixUrl)
-    _ <- errln("")
-    lockContent <- computeLock(inputs, sourceRoot = None)
-    pendingFiles =
-      derivation._1 ++ flake._1 ++ List(
-        (cwd / "scala.lock.json") -> lockContent
-      )
-    fileNames = derivation._2 ++ flake._2 ++ List("scala.lock.json")
     _ <- step("Writing files...")
     _ <- pendingFiles.traverse_ { case (path, content) =>
       writeFile(path, content)
@@ -1601,7 +2063,7 @@ private def doInit(
     _ <- errln("")
     isGit <- execCode("git", "rev-parse", "--is-inside-work-tree")
     _ <-
-      if (isGit == 0 && fileNames.nonEmpty)
+      if (isGit == 0)
         step("Staging generated files...") *>
           exec("git", ("add" :: fileNames)*).void *>
           success(s"Staged ${C.bold}${fileNames.mkString(" ")}${C.reset}")
@@ -1612,6 +2074,71 @@ private def doInit(
     )
   } yield ExitCode.Success
 }
+
+private def initBanner(pname: String): IO[Unit] =
+  errln("") *>
+    errln(
+      s"${C.bold}Initializing scala-cli-nix project: ${C.green}$pname${C.reset}"
+    ) *>
+    errln("")
+
+private def doInit(
+    cwd: Path,
+    inputs: List[String],
+    ref: Option[String]
+): IO[ExitCode] = withHashCache {
+  val pname = cwd.fileName.toString
+  for {
+    _ <- initBanner(pname)
+    scalaCli <- resolveScalaCli
+    scalaCliNixUrl <- resolveScalaCliNixUrl(ref)
+    targets <- listTargets(scalaCli, inputs)
+    scaffold = scalaCliInitScaffold(pname, isCross = targets.sizeIs > 1)
+    scaffoldFiles <- prepareInitFiles(cwd, scaffold, scalaCliNixUrl)
+    _ <- errln("")
+    lockContent <- computeLock(inputs, sourceRoot = None)
+    code <- writeInitFiles(cwd, scaffoldFiles, lockContent)
+  } yield code
+}
+
+/** `init` for an sbt build: the `lock-sbt` pipeline, then a derivation shaped
+  * after the build's runnable modules. Unlike the scala-cli path, the manifest
+  * (which compiles the project) has to run before anything is scaffolded,
+  * because only it knows which modules have a main class. `repos` come from
+  * `init --repository` / `--no-default-repositories`, as for `lock-sbt`.
+  * `--scan-key`s aren't taken here; `scn lock-sbt --scan-key` adds them and
+  * rewrites the lockfile in place.
+  */
+private def doInitSbt(
+    cwd: Path,
+    ref: Option[String],
+    repos: Repos
+): IO[ExitCode] =
+  withHashCache {
+    given Repos = repos
+    val pname = cwd.fileName.toString
+    for {
+      _ <- initBanner(pname)
+      scalaCliNixUrl <- resolveScalaCliNixUrl(ref)
+      _ <- info(s"Found ${C.bold}build.sbt${C.reset}, locking as an sbt build.")
+      _ <- step("Reading the sbt build...")
+      manifest <- runSbtManifest(cwd, scanKeys = Nil)
+      code <- sbtInitScaffold(
+        pname,
+        manifest.modules.map(_.id),
+        manifest.modules.filter(_.mainClass.isDefined).map(_.id)
+      ) match {
+        case Left(msg)       => error(msg).as(ExitCode.Error)
+        case Right(scaffold) =>
+          for {
+            lockContent <- computeSbtLock(manifest, scanKeys = Nil)
+            _ <- errln("")
+            scaffoldFiles <- prepareInitFiles(cwd, scaffold, scalaCliNixUrl)
+            code <- writeInitFiles(cwd, scaffoldFiles, lockContent)
+          } yield code
+      }
+    } yield code
+  }
 
 /** GitHub-URL flavoured `init`. Resolves the URL to a pinned commit + tarball,
   * writes a fetchFromGitHub-shaped `derivation.nix` next to a freshly-locked
@@ -2693,6 +3220,943 @@ def dedupCache(opts: DedupCacheOptions): IO[ExitCode] = withHashCache {
   } yield result
 }
 
+// --- sbt lock command ---
+//
+// Locking an sbt project means asking sbt itself what the build looks like: we
+// inject one-off tasks that print JSON manifests (modules, Scala versions,
+// main classes, sources, declared dependencies, plugins), then feed the
+// coordinates through the same Coursier resolution + hashing pipeline the
+// scala-cli path uses. Unlike that path, the *build* also needs sbt itself
+// available offline, so we additionally lock the launcher, sbt's own boot
+// classpath, the scalaInstance and the compiler bridge.
+
+private val SbtManifestBegin = "##SCN_MANIFEST_BEGIN##"
+private val SbtManifestEnd = "##SCN_MANIFEST_END##"
+
+/** The sbt task we inject to read the build, written to `scn-manifest.sbt` in
+  * the project root and deleted afterwards.
+  *
+  * `ScopeFilter(inAnyProject)` plus `.all(...)` is what makes this
+  * multi-module: every setting is read once per project in the build, in a
+  * stable order, so one task invocation describes the whole build. Note that
+  * sbt synthesizes an aggregate root project for the build's base directory
+  * when `build.sbt` doesn't define one; it shows up here like any other module,
+  * with no sources and no main class.
+  *
+  * Plugins are read from the same task, out of the loaded build's plugin data,
+  * rather than by running a second task inside the meta-build. `reload plugins`
+  * / `reload return` would be the idiomatic way to reach `project/`, but sbt 2
+  * removed those commands.
+  *
+  * `Compile / unmanagedSources` (not `sources`) is deliberate: `sources`
+  * includes generated files under `target/`, which don't exist in the sandbox
+  * and would be recorded as phantom paths. Generators that are self-contained
+  * re-run inside the sandbox anyway.
+  *
+  * `Compile / packageBin / artifactPath` is a *setting*, so reading it costs
+  * nothing. `Compile / mainClass` is a task that compiles the project — which
+  * is why locking an sbt project builds it once, at lock time, where there is
+  * still a network.
+  *
+  * The key must be a `val` (`val scnManifest = taskKey[...]`) rather than
+  * constructed inline as `TaskKey[Unit]("scnManifest") := ...`. sbt 1 accepts
+  * either, but sbt 2 builds its key index from the build definition's `val`
+  * declarations, so the inline form compiles fine and then isn't addressable
+  * from the command line: `Not a valid key: scnManifest`.
+  *
+  * Statements have to be declarations too — a bare `println(...)` at the top
+  * level of a `.sbt` file is a compile error in sbt 2.
+  *
+  * `scnManifest / aggregate := false` is load-bearing on sbt 2. There, bare
+  * settings in a root `.sbt` file are applied to *every* subproject (sbt 1
+  * scopes them to the root project only), so each subproject gets its own
+  * `scnManifest`, and running the key from an aggregating root would run all of
+  * them in parallel. Every copy prints the whole build's manifest, and the
+  * sentinel blocks interleave on stdout into something that isn't JSON. Turning
+  * aggregation off for the key leaves exactly one run, in the root project,
+  * which already describes every module.
+  *
+  * `@transient` on the key is load-bearing on sbt 2, which caches task results
+  * to disk. Without it this task doesn't even compile there — sbt 2 wants a
+  * `sjsonnew.HashWriter` for the whole input tuple and there is none for
+  * `ResolvedProject` / `ModuleID` / `VirtualFileRef` — and were a `HashWriter`
+  * somehow found, the second lock of an unchanged project would be a cache hit
+  * that prints nothing, failing on the missing sentinels. `@transient` is the
+  * opt-out sbt 2 itself suggests (alongside `Def.uncached`, which sbt 1 doesn't
+  * have); being a plain Scala annotation, sbt 1 just ignores it.
+  *
+  * JSON is printed by hand rather than via a library: the meta-build has no
+  * JSON dependency and adding one would mean resolving it at an awkward moment.
+  * Output is sentinel-delimited so sbt's own logging can be discarded.
+  *
+  * We don't ask sbt for scalaInstance / compiler-bridge paths. The CLI
+  * re-resolves both from canonical coordinates instead, which routes them
+  * through `collectEntries` and so captures the parent POMs, imported BOMs and
+  * evicted-version POMs that offline resolution needs.
+  */
+private def sbtManifestSbt(scanKeys: List[String]): String =
+  SbtManifestSbtBase + sbtScanKeysSbt(scanKeys)
+
+private val SbtManifestSbtBase: String =
+  """@transient val scnManifest = taskKey[Unit]("scala-cli-nix build manifest")
+    |val scnAllProjects = ScopeFilter(inAnyProject)
+    |
+    |scnManifest / aggregate := false
+    |
+    |scnManifest := {
+    |  val projs = thisProject.all(scnAllProjects).value
+    |  val svs = scalaVersion.all(scnAllProjects).value
+    |  val sbvs = scalaBinaryVersion.all(scnAllProjects).value
+    |  // sbt 2's `platform` ("jvm", "sjs1", "native0.5"), by name: sbt 1 has no
+    |  // such key, and reads this as undefined in every project.
+    |  val platforms = SettingKey[String]("platform").?.all(scnAllProjects).value
+    |  val mcs = (Compile / mainClass).all(scnAllProjects).value
+    |  val libs = libraryDependencies.all(scnAllProjects).value
+    |  val mainSrcs = (Compile / unmanagedSources).all(scnAllProjects).value
+    |  val mainResDirs = (Compile / unmanagedResourceDirectories).all(scnAllProjects).value
+    |  val testSrcs = (Test / unmanagedSources).all(scnAllProjects).value
+    |  val testResDirs = (Test / unmanagedResourceDirectories).all(scnAllProjects).value
+    |  val pkgBins = (Compile / packageBin / artifactPath).all(scnAllProjects).value
+    |  val buildBase = (ThisBuild / baseDirectory).value.toPath
+    |  val sbtVer = sbtVersion.value
+    |  val scalaBootVersion = scala.util.Properties.versionNumberString
+    |  val scnConverter = fileConverter.value
+    |  // The launcher's own view of its boot layout: `scalaProvider.jars` is
+    |  // what lives in `<boot>/scala-<v>/lib/` and `mainClasspath` is what
+    |  // lives in `<boot>/scala-<v>/org.scala-sbt/sbt/<sbtVersion>/`. Reporting
+    |  // the real file list beats reconstructing it from Maven coordinates:
+    |  // the two sbt generations lay `lib/` out differently (sbt 1 unversions
+    |  // scala-compiler/library/reflect; sbt 2 keeps versioned Scala 3 names
+    |  // plus an unversioned scala-library.jar), and that is sbt's business to
+    |  // know, not ours to guess.
+    |  val scnProvider = appConfiguration.value.provider
+    |  val scnBootDir = scnProvider.scalaProvider.launcher.bootDirectory.toPath
+    |  val scnBootFiles =
+    |    (scnProvider.scalaProvider.jars.toSeq ++ scnProvider.mainClasspath.toSeq).distinct
+    |
+    |  def q(s: String): String =
+    |    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    |  def arr(items: Seq[String]): String = items.mkString("[", ",", "]")
+    |  def obj(entries: Seq[(String, String)]): String =
+    |    entries.map { case (k, v) => q(k) + ":" + v }.mkString("{", ",", "}")
+    |  // sbt 1 hands back a java.io.File here; sbt 2 runs on virtual paths and
+    |  // hands back an xsbti.VirtualFileRef whose toString is placeholder-based
+    |  // ("${OUT}/jvm/scala-3.9.0/..."). `fileConverter` exists in both and maps
+    |  // either back to a real path, so this stays version-agnostic rather than
+    |  // hardcoding what ${OUT} expands to.
+    |  def realPath(a: Any): java.nio.file.Path = a match {
+    |    case f: java.io.File => f.toPath
+    |    case other => scnConverter.toPath(other.asInstanceOf[xsbti.VirtualFileRef])
+    |  }
+    |  val scnCsrCacheDir = realPath(csrCacheDirectory.value).toString
+    |  // Paths are recorded relative to the build root, which is what the
+    |  // sandbox sees as its source tree. Anything outside it (a symlinked
+    |  // source dir, say) has no in-sandbox equivalent and is dropped.
+    |  def rel(a: Any): Option[String] = {
+    |    val r = buildBase.relativize(realPath(a)).toString
+    |    if (r.startsWith("..") || r.isEmpty) None else Some(r)
+    |  }
+    |  def relAll(fs: Seq[File]): Seq[String] = fs.flatMap(rel).distinct.sorted
+    |
+    |  def isScalaStd(m: ModuleID): Boolean =
+    |    m.organization == "org.scala-lang" &&
+    |      (m.name == "scala-library" || m.name == "scala3-library" ||
+    |       m.name == "scala-compiler" || m.name == "scala3-compiler" ||
+    |       m.name == "scala-reflect")
+    |  // Classify each `;`-separated configuration mapping on a ModuleID:
+    |  // standard main scopes stay together, `test*` goes into test scope, and
+    |  // custom configurations (e.g. `% Smithy4s`) are grouped separately so
+    |  // resolving them in `computeSbtLock` cannot evict a Compile dependency
+    |  // (or vice versa).
+    |  val mainScopes = Set(
+    |    "", "compile", "runtime", "default", "provided", "optional",
+    |    "compile-internal", "runtime-internal"
+    |  )
+    |  def depScopes(m: ModuleID): Seq[String] =
+    |    m.configurations match {
+    |      case None => Seq("compile")
+    |      case Some(cfg) =>
+    |        cfg.split(";").toSeq.map { seg =>
+    |          val arrow = seg.indexOf("->")
+    |          val left = if (arrow < 0) seg else seg.substring(0, arrow)
+    |          left.trim.toLowerCase
+    |        }.distinct
+    |    }
+    |  // On sbt 2 a cross-versioned module is also suffixed with its platform
+    |  // when that is not the JVM: `"org.scala-js" %% "scalajs-dom"` in a
+    |  // Scala.js project is scalajs-dom_sjs1_3. The module's own platform
+    |  // (`.platform(...)`, which plugins set on their JVM-side artifacts) wins
+    |  // over the project's. `platformOpt` is sbt 2's, so it is read reflectively.
+    |  def platformOpt(m: ModuleID): Option[String] =
+    |    scala.util.Try(m.getClass.getMethod("platformOpt").invoke(m))
+    |      .toOption
+    |      .collect { case Some(p: String) => p }
+    |  def depJson(m: ModuleID, sv: String, sbv: String, projectPlatform: Option[String]): String = {
+    |    val platform = platformOpt(m).orElse(projectPlatform).filter(_ != "jvm")
+    |    val name = CrossVersion(m.crossVersion, sv, sbv)
+    |      .map(cross => cross(platform.fold(m.name)(p => m.name + "_" + p)))
+    |      .getOrElse(m.name)
+    |    "{\"groupId\":" + q(m.organization) + ",\"artifactId\":" + q(name) +
+    |      ",\"version\":" + q(m.revision) + "}"
+    |  }
+    |
+    |  val moduleJson = projs.zipWithIndex.map { case (p, i) =>
+    |    val sv = svs(i)
+    |    val sbv = sbvs(i)
+    |    val platform = platforms(i)
+    |    val declared = libs(i).filterNot(isScalaStd).distinct
+    |    val mainDeps = declared
+    |      .filter(m => depScopes(m).exists(mainScopes.contains))
+    |      .map(m => depJson(m, sv, sbv, platform))
+    |    val testDeps = declared
+    |      .filter(m => depScopes(m).exists(_.startsWith("test")))
+    |      .map(m => depJson(m, sv, sbv, platform))
+    |    val customByScope = declared
+    |      .flatMap { m =>
+    |        val j = depJson(m, sv, sbv, platform)
+    |        depScopes(m)
+    |          .filterNot(s => mainScopes.contains(s) || s.startsWith("test"))
+    |          .map(s => (s, j))
+    |      }
+    |      .groupBy(_._1)
+    |      .toSeq
+    |      .sortBy(_._1)
+    |      .map { case (scope, pairs) => (scope, arr(pairs.map(_._2).distinct)) }
+    |    val mainJson = mcs(i) match { case Some(m) => q(m); case None => "null" }
+    |    val pkgBin = rel(pkgBins(i)).getOrElse("")
+    |    "{\"id\":" + q(p.id) +
+    |      ",\"scalaVersion\":" + q(sv) +
+    |      ",\"mainClass\":" + mainJson +
+    |      ",\"packageBin\":" + q(pkgBin) +
+    |      ",\"dependsOn\":" + arr(p.dependencies.map(d => q(d.project.project))) +
+    |      ",\"sources\":" + arr(relAll(mainSrcs(i)).map(q)) +
+    |      ",\"resourceDirs\":" + arr(relAll(mainResDirs(i).filter(_.exists)).map(q)) +
+    |      ",\"dependencies\":" + arr(mainDeps) +
+    |      ",\"customDependencies\":" + obj(customByScope) +
+    |      ",\"testSources\":" + arr(relAll(testSrcs(i)).map(q)) +
+    |      ",\"testResourceDirs\":" + arr(relAll(testResDirs(i).filter(_.exists)).map(q)) +
+    |      ",\"testDependencies\":" + arr(testDeps) + "}"
+    |  }
+    |
+    |  // Plugins come from the meta-build's own resolution, reachable from
+    |  // here via the loaded build's plugin data. `reload plugins` would be
+    |  // the obvious route but sbt 2 removed that command, and this works on
+    |  // both. Report per-configuration modules together with their resolved
+    |  // artifact file paths so the CLI can lock the cached files directly
+    |  // (preserving custom plugin resolvers, Ivy layouts, classifiers and
+    |  // per-configuration versions) and fall back to per-configuration forced
+    |  // resolution only for artifacts outside the Coursier cache.
+    |  val pluginReport = sbt.Project
+    |    .extract(state.value)
+    |    .currentUnit
+    |    .unit
+    |    .plugins
+    |    .pluginData
+    |    .report
+    |  def attr(m: ModuleID, k: String): Option[String] =
+    |    m.extraAttributes.get("e:" + k).orElse(m.extraAttributes.get(k))
+    |  // sbt 1 reports a plugin under its *unsuffixed* name plus sbtVersion /
+    |  // scalaVersion marker attributes; the published Maven artifact is
+    |  // `<name>_<scalaVersion>_<sbtVersion>` (sbt-buildinfo_2.12_1.0). sbt 2
+    |  // reports the suffixed name directly (sbt-assembly_sbt2_3) and carries
+    |  // no markers. Requiring *both* markers is what distinguishes the two,
+    |  // and it also excludes unrelated artifacts that happen to carry other
+    |  // extra attributes (scala3-sbt-bridge has info.* ones).
+    |  def pluginDepJson(m: ModuleID): String = {
+    |    val name = (attr(m, "scalaVersion"), attr(m, "sbtVersion")) match {
+    |      case (Some(scalaBin), Some(sbtBin)) =>
+    |        m.name + "_" + scalaBin + "_" + sbtBin
+    |      case _ => m.name
+    |    }
+    |    "{\"groupId\":" + q(m.organization) + ",\"artifactId\":" + q(name) +
+    |      ",\"version\":" + q(m.revision) + "}"
+    |  }
+    |  val pluginConfigsJson = pluginReport.toSeq
+    |    .flatMap(_.configurations)
+    |    .map { cfg =>
+    |      val mods = cfg.modules
+    |        .filterNot(_.evicted)
+    |        .map { mr =>
+    |          val files = mr.artifacts.map(a => q(realPath(a._2).toString)).distinct.sorted
+    |          "{\"dep\":" + pluginDepJson(mr.module) + ",\"files\":" + arr(files) + "}"
+    |        }
+    |        .distinct
+    |      arr(mods)
+    |    }
+    |    .filterNot(_ == "[]")
+    |    .distinct
+    |  val bootFileJson = scnBootFiles.map { f =>
+    |    q(scnBootDir.relativize(f.toPath).toString)
+    |  }
+    |  val extraJson = scnExtraDependencies.value.distinct.sorted
+    |  val payload =
+    |    "{\"bootFiles\":" + arr(bootFileJson) +
+    |      ",\"extraDependencies\":" + arr(extraJson) +
+    |      ",\"bootDirectory\":" + q(scnBootDir.toString) +
+    |      ",\"coursierCache\":" + q(scnCsrCacheDir) +
+    |      ",\"sbtVersion\":" + q(sbtVer) +
+    |      ",\"scalaBootVersion\":" + q(scalaBootVersion) +
+    |      ",\"pluginConfigs\":" + arr(pluginConfigsJson) +
+    |      ",\"modules\":" + arr(moduleJson) + "}"
+    |  // One `println`, so nothing else writing to stdout can land between the
+    |  // sentinels and the payload.
+    |  println("##SCN_MANIFEST_BEGIN##\n" + payload + "\n##SCN_MANIFEST_END##")
+    |}
+    |""".stripMargin
+
+/** The `--scan-key` half of `scn-manifest.sbt`: `scnExtraDependencies`, the
+  * coordinates every scanned key holds, in every project that defines it.
+  *
+  * A scanned key is one whose value is a `Seq[ModuleID]` that something
+  * resolves *outside* the project's `update` — typically a plugin task that
+  * builds a synthetic module and runs `dependencyResolution` on it at task time
+  * (smithy4s' `Compile / smithy4sAllExternalDependencies`). The module locks
+  * never see those artifacts, so the sandbox has to be told about them.
+  *
+  * Each key is spliced in verbatim as a Scala expression, so it is written the
+  * way `build.sbt` would write it (`Compile / smithy4sAllExternalDependencies`)
+  * and plugin `autoImport`s are in scope. It is read in each project that
+  * defines it (`getOpt`; a `ScopeFilter` with `.all` fails on an undefined key
+  * rather than skipping it), so one key may name something only some projects
+  * have. Per project rather than via `scnAllProjects` also because a
+  * cross-versioned coordinate needs that project's own Scala version for its
+  * suffix.
+  */
+private def sbtScanKeysSbt(scanKeys: List[String]): String = {
+  val body =
+    if (scanKeys.isEmpty) "Seq.empty[String]"
+    else {
+      val perKey = scanKeys
+        .map { k =>
+          s"""      { val k = ref / ($k)
+             |        if (scnExtracted.getOpt(k).isEmpty) Nil
+             |        else List(Def.task { scnDepsJson(k.value, (ref / scalaVersion).value, (ref / scalaBinaryVersion).value) }) }""".stripMargin
+        }
+        .mkString(",\n")
+      s"""Def.taskDyn {
+         |    val scnExtracted = Project.extract(state.value)
+         |    loadedBuild.value.allProjectRefs.map(_._1).flatMap { ref =>
+         |      List(
+         |$perKey
+         |      ).flatten
+         |    }.join.map(_.flatten)
+         |  }.value""".stripMargin
+    }
+  // Raw (non-interpolated) literal: `s"..."` would process the backslash
+  // escapes the generated JSON quoting relies on.
+  """
+     |@transient val scnExtraDependencies = taskKey[Seq[String]]("scala-cli-nix --scan-key coordinates")
+     |
+     |def scnDepsJson(ms: Seq[ModuleID], sv: String, sbv: String): Seq[String] =
+     |  ms.map { m =>
+     |    def q(s: String): String =
+     |      "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+     |    val name = CrossVersion(m.crossVersion, sv, sbv)
+     |      .map(_(m.name))
+     |      .getOrElse(m.name)
+     |    "{\"groupId\":" + q(m.organization) + ",\"artifactId\":" + q(name) +
+     |      ",\"version\":" + q(m.revision) + "}"
+     |  }
+     |
+     |scnExtraDependencies := """.stripMargin + body + "\n"
+}
+
+case class SbtManifestDep(groupId: String, artifactId: String, version: String)
+    derives Decoder {
+  def toDependency: Dependency = Dependency.of(groupId, artifactId, version)
+}
+
+case class SbtPluginModule(
+    dep: SbtManifestDep,
+    files: List[String]
+) derives Decoder
+
+case class SbtManifestModule(
+    id: String,
+    scalaVersion: String,
+    mainClass: Option[String],
+    packageBin: String,
+    dependsOn: List[String],
+    sources: List[String],
+    resourceDirs: List[String],
+    dependencies: List[SbtManifestDep],
+    customDependencies: Map[String, List[SbtManifestDep]],
+    testSources: List[String],
+    testResourceDirs: List[String],
+    testDependencies: List[SbtManifestDep]
+)
+
+object SbtManifestModule {
+  given Decoder[SbtManifestModule] = Decoder.instance { c =>
+    for {
+      id <- c.get[String]("id")
+      scalaVersion <- c.get[String]("scalaVersion")
+      mainClass <- c.get[Option[String]]("mainClass")
+      packageBin <- c.get[String]("packageBin")
+      dependsOn <- c.get[List[String]]("dependsOn")
+      sources <- c.get[List[String]]("sources")
+      resourceDirs <- c.get[List[String]]("resourceDirs")
+      dependencies <- c.get[List[SbtManifestDep]]("dependencies")
+      customDependencies <- c
+        .getOrElse[Map[String, List[SbtManifestDep]]]("customDependencies")(
+          Map.empty
+        )
+      testSources <- c.get[List[String]]("testSources")
+      testResourceDirs <- c.get[List[String]]("testResourceDirs")
+      testDependencies <- c.get[List[SbtManifestDep]]("testDependencies")
+    } yield SbtManifestModule(
+      id,
+      scalaVersion,
+      mainClass,
+      packageBin,
+      dependsOn,
+      sources,
+      resourceDirs,
+      dependencies,
+      customDependencies,
+      testSources,
+      testResourceDirs,
+      testDependencies
+    )
+  }
+}
+
+case class SbtManifest(
+    sbtVersion: String,
+    scalaBootVersion: String,
+    bootDirectory: String,
+    coursierCache: Option[String],
+    bootFiles: List[String],
+    pluginConfigs: List[List[SbtPluginModule]],
+    modules: List[SbtManifestModule],
+    extraDependencies: List[SbtManifestDep]
+) derives Decoder
+
+/** Decide which `--scan-key` expressions `lock-sbt` should evaluate:
+  *   - `--clear-scan-keys` resets persisted keys to empty (cannot be combined
+  *     with `--scan-key`).
+  *   - Passing one or more `--scan-key` replaces persisted keys.
+  *   - Omitting both carries forward the keys recorded in the existing
+  *     lockfile.
+  */
+def resolveScanKeys(
+    cliKeys: List[String],
+    clear: Boolean,
+    persistedKeys: List[String]
+): Either[String, List[String]] =
+  if (clear && cliKeys.nonEmpty)
+    Left("Cannot pass both --scan-key and --clear-scan-keys.")
+  else if (clear) Right(Nil)
+  else if (cliKeys.nonEmpty) Right(cliKeys.distinct)
+  else Right(persistedKeys)
+
+/** Partition meta-build plugin configurations into:
+  *   1. `(url, localPath)` pairs for artifacts already present under one of
+  *      `cacheRoots` (`http://` / `https://` Coursier cache entries), which can
+  *      be locked directly without re-resolving.
+  *   2. Deduplicated `(uncoveredDeps, forcedConfigDeps)` pairs for
+  *      configurations that contain at least one module needing fallback
+  *      Coursier resolution (because it has no artifact files, e.g. a POM-only
+  *      aggregator, or has a non-boot file outside the Coursier cache). Passing
+  *      only `uncoveredDeps` as roots while forcing `forcedConfigDeps` avoids
+  *      re-fetching cached plugins (which may come from custom resolvers in
+  *      `project/plugins.sbt`).
+  *
+  * Files inside `bootDir` are ignored (they are already covered by the locked
+  * sbt toolchain).
+  */
+def partitionPluginConfigs(
+    configs: List[List[SbtPluginModule]],
+    cacheRoots: List[Path],
+    bootDir: Option[Path]
+): (
+    List[(String, Path)],
+    List[(List[SbtManifestDep], List[SbtManifestDep])]
+) = {
+  val bootPrefix = bootDir.map(_.toString.stripSuffix("/") + "/")
+  def isBootFile(p: String): Boolean = bootPrefix.exists(p.startsWith)
+  def mapCached(p: String): Option[(String, Path)] = {
+    val path = Path(p)
+    cacheRoots.collectFirst(Function.unlift { root =>
+      urlForCachePathIn(root, path).map(url => (url, path))
+    })
+  }
+
+  val (directNested, fallbackNested) = configs.map { cfg =>
+    val perMod = cfg.map { pm =>
+      val nonBoot = pm.files.filterNot(isBootFile)
+      val mapped = nonBoot.flatMap(mapCached)
+      val fullyCovered =
+        if (pm.files.isEmpty) false
+        else mapped.size == nonBoot.size
+      (pm.dep, mapped, !fullyCovered)
+    }
+    val direct = perMod.flatMap(_._2)
+    val uncovered = perMod.collect { case (dep, _, true) => dep }.distinct
+    val fallback =
+      if (uncovered.nonEmpty) List((uncovered, cfg.map(_.dep).distinct))
+      else Nil
+    (direct, fallback)
+  }.unzip
+
+  (
+    directNested.flatten.distinctBy(_._1),
+    fallbackNested.flatten.distinct
+  )
+}
+
+/** Transitive closure of the sbt projects `id` depends on, excluding `id`
+  * itself. `direct` maps each project id to its immediate `dependsOn` ids.
+  *
+  * Cycles can't occur in a well-formed sbt build, but a malformed one shouldn't
+  * hang the locker, so visited ids are tracked. The result is sorted for
+  * lockfile determinism; sbt works out the actual build order itself.
+  */
+def transitiveInternalDeps(
+    direct: Map[String, List[String]],
+    id: String
+): List[String] = {
+  @scala.annotation.tailrec
+  def loop(frontier: List[String], seen: Set[String]): Set[String] =
+    frontier match {
+      case Nil                                 => seen
+      case next :: rest if seen.contains(next) => loop(rest, seen)
+      case next :: rest                        =>
+        loop(direct.getOrElse(next, Nil) ++ rest, seen + next)
+    }
+  (loop(direct.getOrElse(id, Nil), Set.empty) - id).toList.sorted
+}
+
+/** The `sbt` launcher to shell out to at lock time. `SCALA_CLI_NIX_SBT` is set
+  * by the Nix wrapper; the PATH fallback keeps the CLI usable outside Nix.
+  *
+  * This is only ever the *lock-time* sbt, which has network access and simply
+  * bootstraps whatever `project/build.properties` asks for. The sbt that runs
+  * inside the sandbox is the locked `sbt-launch.jar` instead — see
+  * `SbtToolchainLock`.
+  */
+private def sbtCommand: String =
+  sys.env.getOrElse("SCALA_CLI_NIX_SBT", "sbt")
+
+private def extractSentinel(
+    out: String,
+    begin: String,
+    end: String,
+    what: String
+): IO[String] = {
+  val beginIdx = out.indexOf(begin)
+  val endIdx = out.indexOf(end)
+  if (beginIdx < 0 || endIdx < 0)
+    IO.raiseError(
+      new RuntimeException(
+        s"sbt output did not contain the $what sentinels. Output:\n$out"
+      )
+    )
+  else IO.pure(out.substring(beginIdx + begin.length, endIdx).trim)
+}
+
+/** Run the manifest task, returning the parsed build description.
+  *
+  * One sbt startup and one injected file. Reading the plugins from the main
+  * build (see `SbtManifestSbt`) is what keeps it to one: the obvious route,
+  * `reload plugins` / `reload return` around a task defined in `project/`, only
+  * works on sbt 1 — sbt 2 removed those commands and rejects the command line
+  * with "Expected end of input".
+  */
+private def runSbtManifest(
+    projectDir: Path,
+    scanKeys: List[String]
+): IO[SbtManifest] = {
+  val manifestSbt = projectDir / "scn-manifest.sbt"
+  val runSbt =
+    ProcessBuilder(
+      sbtCommand,
+      // `--server` forces the in-process JVM sbt instead of the native thin
+      // client. For sbt 2 the launcher defaults to the client, which talks to
+      // a persistent background server — and a server started before we wrote
+      // `scn-manifest.sbt` serves its already-loaded build definition, so the
+      // task simply isn't there: `Not a valid key: scnManifest`. It also means
+      // we never attach to (or disturb) a developer's running sbt session.
+      List("--server", "-no-colors", "-batch", "scnManifest")
+    )
+      .withWorkingDirectory(projectDir)
+      .spawn[IO]
+      .use { proc =>
+        val stdout = proc.stdout.through(fs2.text.utf8.decode).compile.string
+        val stderr = proc.stderr.through(fs2.io.stderr[IO]).compile.drain
+        (stdout, stderr).parTupled.flatMap { (out, _) =>
+          proc.exitValue.flatMap { code =>
+            // sbt reports task and build-definition errors on *stdout*, which
+            // we capture rather than forward. Replaying it into the failure
+            // means a broken build definition says so instead of just
+            // surfacing an exit code.
+            IO.raiseError(
+              new RuntimeException(s"sbt exited with code $code. Output:\n$out")
+            ).whenA(code != 0)
+              .as(out)
+          }
+        }
+      }
+  (writeFile(manifestSbt, sbtManifestSbt(scanKeys)) *> runSbt)
+    .guarantee(Files[IO].deleteIfExists(manifestSbt).void)
+    .flatMap { out =>
+      extractSentinel(out, SbtManifestBegin, SbtManifestEnd, "manifest")
+        .flatMap { payload =>
+          IO.fromEither(
+            parseJson(payload)
+              .flatMap(_.as[SbtManifest])
+              .leftMap(e =>
+                new RuntimeException(
+                  s"Failed to parse the sbt manifest: $e\n$payload"
+                )
+              )
+          )
+        }
+    }
+}
+
+/** Coordinates whose resolution yields the Zinc `scalaInstance` for a given
+  * Scala version — the compiler sbt will invoke. For Scala 3 that is
+  * `scala3-compiler` plus `scaladoc` (sbt puts both on the instance's
+  * classpath); for Scala 2 the single `scala-compiler` artifact pulls in what
+  * it needs transitively.
+  */
+private def scalaInstanceDeps(scalaVersion: String): List[Dependency] =
+  scalaVersion.takeWhile(_ != '.') match {
+    case "3" =>
+      List(
+        Dependency.of("org.scala-lang", "scala3-compiler_3", scalaVersion),
+        Dependency.of("org.scala-lang", "scaladoc_3", scalaVersion)
+      )
+    case "2" =>
+      List(Dependency.of("org.scala-lang", "scala-compiler", scalaVersion))
+    case other =>
+      sys.error(s"scala-cli-nix: unsupported Scala major version '$other'")
+  }
+
+/** Compiler bridge coordinates. Scala 3 publishes a prebuilt bridge per
+  * compiler version; Scala 2's bridge is published per *sbt* version and is
+  * compiled by sbt on first use, which is why its sources have to be in the
+  * offline cache too.
+  */
+private def compilerBridgeDep(
+    scalaVersion: String,
+    sbtVersion: String
+): Dependency =
+  scalaVersion.takeWhile(_ != '.') match {
+    case "3" =>
+      Dependency.of("org.scala-lang", "scala3-sbt-bridge", scalaVersion)
+    case "2" =>
+      val binaryVersion = scalaVersion.split('.').take(2).mkString(".")
+      Dependency.of(
+        "org.scala-sbt",
+        s"compiler-bridge_$binaryVersion",
+        sbtVersion
+      )
+    case other =>
+      sys.error(s"scala-cli-nix: unsupported Scala major version '$other'")
+  }
+
+private def sortedEntries(entries: List[ArtifactEntry]): List[ArtifactEntry] =
+  entries.distinctBy(_.url).sortBy(_.url)
+
+/** Resolve a dependency set and hash it along with every POM the offline
+  * resolver will want. Empty in, empty out — no pointless Coursier call.
+  */
+private def resolveAndHash(
+    deps: List[Dependency]
+)(using HashCache, Repos): IO[List[ArtifactEntry]] =
+  if (deps.isEmpty) IO.pure(Nil)
+  else fetchArtifacts(deps*).flatMap(collectEntries).map(sortedEntries)
+
+/** Like [[resolveAndHash]], for `--scan-key` coordinates: the union of
+  * resolving them all together and resolving each one on its own.
+  *
+  * A plugin resolves what a scanned key holds at task time, often each thing in
+  * a resolution of its own (Scala.js's linker, apart from the project's
+  * libraries). One joint resolution keeps only the highest version of a library
+  * two coordinates share, so the lower one the other task asks for would be
+  * missing from the sandbox. The joint resolution is kept too, for a plugin
+  * that resolves a key's coordinates together.
+  */
+private def resolveEachAndHash(
+    deps: List[Dependency]
+)(using HashCache, Repos): IO[List[ArtifactEntry]] =
+  if (deps.sizeIs <= 1) resolveAndHash(deps)
+  else
+    (fetchArtifacts(deps*), deps.parTraverseN(8)(dep => fetchArtifacts(dep)))
+      .parMapN((joint, each) => (joint :: each).flatten.distinctBy(_._1.getUrl))
+      .flatMap(collectEntries)
+      .map(sortedEntries)
+
+def computeSbtLock(
+    manifest: SbtManifest,
+    scanKeys: List[String]
+)(using HashCache, Repos): IO[String] = {
+  val directDeps =
+    manifest.modules.map(m => m.id -> m.dependsOn).toMap
+  // sbt's own Scala is in here alongside the modules': the launcher's `lib/`
+  // holds sbt's Scala stack, and for sbt 2 that is a Scala *3* compiler whose
+  // version need not match anything the project compiles with.
+  val scalaVersions =
+    (manifest.scalaBootVersion :: manifest.modules.map(
+      _.scalaVersion
+    )).distinct.sorted
+
+  for {
+    _ <- info(s"sbt version: ${C.bold}${manifest.sbtVersion}${C.reset}")
+    _ <- info(
+      s"sbt's own Scala (boot): ${C.bold}${manifest.scalaBootVersion}${C.reset}"
+    )
+    _ <- info(
+      s"Scala version(s): ${C.bold}${scalaVersions.mkString(", ")}${C.reset}"
+    )
+    _ <- info(
+      s"Modules: ${C.bold}${manifest.modules.map(_.id).mkString(", ")}${C.reset}"
+    )
+    _ <- manifest.modules.traverse_ { m =>
+      val mc = m.mainClass.getOrElse("<none>")
+      val deps =
+        if (m.dependsOn.isEmpty) ""
+        else s", dependsOn ${m.dependsOn.mkString("+")}"
+      info(
+        s"  ${C.bold}${m.id}${C.reset}: ${m.sources.size} sources, " +
+          s"${m.dependencies.size} deps, main class $mc$deps"
+      )
+    }
+
+    // --- Per-module dependency resolution ---
+    // Each module resolves on its own: two modules can legitimately land on
+    // different winners for the same library, and each needs its own winner in
+    // the cache for sbt's offline update to succeed. Custom configurations
+    // (e.g. `% Smithy4s`) resolve in separate passes so they cannot evict a
+    // Compile dependency (or vice versa), then merge into the cache-only
+    // `libraryDependencies` list.
+    moduleLocks <- manifest.modules.traverse { m =>
+      for {
+        _ <- step(s"Resolving dependencies for ${m.id}...")
+        mainEntries <- resolveAndHash(m.dependencies.map(_.toDependency))
+        customEntries <- m.customDependencies.toList
+          .sortBy(_._1)
+          .flatTraverse { case (_, deps) =>
+            resolveAndHash(deps.map(_.toDependency))
+          }
+        // The test scope compiles against the main scope too, so its cache
+        // needs both resolutions.
+        testEntries <- resolveAndHash(
+          (m.dependencies ++ m.testDependencies).map(_.toDependency)
+        )
+        testLock = Option.when(m.testSources.nonEmpty)(
+          SbtTestLock(
+            sources = m.testSources,
+            resourceDirs = m.testResourceDirs,
+            libraryDependencies = testEntries
+          )
+        )
+      } yield m.id -> SbtModuleLock(
+        scalaVersion = m.scalaVersion,
+        mainClass = m.mainClass,
+        packageBin = m.packageBin,
+        internalDependencies = transitiveInternalDeps(directDeps, m.id),
+        libraryDependencies = sortedEntries(mainEntries ++ customEntries),
+        test = testLock
+      )
+    }
+
+    // --- sbt plugins (meta-build) ---
+    // Lock resolved plugin jars directly from sbt's `pluginData.report`
+    // (`ModuleReport.artifacts`) whenever they live under the Coursier cache:
+    // this matches sbt's exact artifacts across all meta-build configurations
+    // without redundant fetches, and preserves custom plugin resolvers, Ivy
+    // layouts, classifiers, and per-configuration versions. Fall back to
+    // per-configuration forced Coursier passes only for configurations that
+    // contain uncached or POM-only modules.
+    pluginModuleCount = manifest.pluginConfigs.flatten.map(_.dep).distinct.size
+    _ <- info(
+      s"Meta-build (plugin) modules: ${C.bold}$pluginModuleCount${C.reset}"
+    )
+    pluginEntries <- {
+      if (manifest.pluginConfigs.isEmpty) IO.pure(List.empty[ArtifactEntry])
+      else
+        step("Locking sbt plugins...") *> {
+          val sbtCacheRoot = manifest.coursierCache.map(Path(_))
+          val cacheRoots = (sbtCacheRoot.toList :+ cachePath).distinct
+          val primaryRoot = sbtCacheRoot.getOrElse(cachePath)
+          val (directFiles, fallbackConfigs) = partitionPluginConfigs(
+            manifest.pluginConfigs,
+            cacheRoots,
+            Some(Path(manifest.bootDirectory))
+          )
+          for {
+            directEntries <-
+              if (directFiles.isEmpty) IO.pure(Nil)
+              else
+                collectEntriesFromFiles(
+                  directFiles,
+                  primaryRoot,
+                  keepDeclaredJars = false
+                )
+            fallbackEntries <-
+              if (fallbackConfigs.isEmpty) IO.pure(Nil)
+              else
+                fallbackConfigs
+                  .flatTraverse { case (uncovered, cfgDeps) =>
+                    val forced =
+                      cfgDeps.map(d => (d.groupId, d.artifactId, d.version))
+                    fetchArtifactsForced(forced, uncovered.map(_.toDependency)*)
+                  }
+                  .map(_.distinctBy(_._1.getUrl))
+                  .flatMap(collectEntries)
+          } yield sortedEntries(directEntries ++ fallbackEntries)
+        }
+    }
+
+    // --- --scan-key coordinates: resolved by a plugin at task time ---
+    extraEntries <- {
+      if (manifest.extraDependencies.isEmpty) IO.pure(List.empty[ArtifactEntry])
+      else
+        step(
+          s"Resolving scanned keys (${scanKeys.mkString(", ")}): ${manifest.extraDependencies.distinct.size} coordinates..."
+        ) *> resolveEachAndHash(
+          manifest.extraDependencies.distinct.map(_.toDependency)
+        )
+    }
+
+    // --- sbt launcher JAR, exec'd directly inside the sandbox ---
+    _ <- step(s"Resolving sbt launcher (sbt ${manifest.sbtVersion})...")
+    launcherArtifacts <- fetchArtifacts(
+      Dependency.of("org.scala-sbt", "sbt-launch", manifest.sbtVersion)
+    )
+    launcherJarArtifact = launcherArtifacts
+      .find(_._1.getUrl.endsWith(s"sbt-launch-${manifest.sbtVersion}.jar"))
+      .getOrElse(
+        sys.error(
+          s"scala-cli-nix: org.scala-sbt:sbt-launch:${manifest.sbtVersion} did not resolve a jar"
+        )
+      )
+
+    // --- sbt's own boot classpath ---
+    _ <- step(s"Resolving sbt boot artifacts (sbt ${manifest.sbtVersion})...")
+    bootArtifacts <- fetchArtifacts(
+      Dependency.of("org.scala-sbt", "sbt", manifest.sbtVersion)
+    )
+    _ <- info(
+      s"sbt boot: ${C.bold}${bootArtifacts.size}${C.reset} artifacts (resolved)"
+    )
+
+    _ <- step("Resolving scalaInstance(s)...")
+    scalaInstanceEntries <- resolveAndHash(
+      scalaVersions.flatMap(scalaInstanceDeps)
+    )
+
+    _ <- step("Resolving compiler bridge(s)...")
+    bridgeEntries <- resolveAndHash(
+      scalaVersions.map(compilerBridgeDep(_, manifest.sbtVersion))
+    )
+
+    _ <- step("Hashing sbt launcher...")
+    launcherEntry <- {
+      val (artifact, file) = launcherJarArtifact
+      sha256Base64(Path.fromNioPath(file.toPath))
+        .map(h => ArtifactEntry(artifact.getUrl, h))
+    }
+
+    _ <- step("Hashing sbt boot Coursier cache (full transitive)...")
+    bootCacheEntries <- collectEntries(bootArtifacts)
+
+    // Recover each boot file's origin by content hash. The launcher renames
+    // files on its way into the boot directory (sbt 1's `scala-library.jar` is
+    // `scala-library-<v>.jar` from Maven), so the name tells us nothing, but
+    // the bytes are untouched.
+    _ <- step("Matching sbt boot files to resolved artifacts...")
+    bootFileEntries <- {
+      val hashToUrl =
+        (bootCacheEntries ++ scalaInstanceEntries ++ bridgeEntries)
+          .map(e => e.sha256 -> e.url)
+          .toMap
+      val bootRoot = Path(manifest.bootDirectory)
+      manifest.bootFiles.sorted.traverse { rel =>
+        sha256Base64(bootRoot / rel).map { hash =>
+          hashToUrl.get(hash) match {
+            case Some(url) => SbtBootFile(rel, url, hash)
+            case None      =>
+              // Leaving a boot file out would surface in the sandbox as
+              // sbt#4955 or a NoClassDefFoundError, a long way from the cause.
+              sys.error(
+                s"scala-cli-nix: boot file '$rel' under ${manifest.bootDirectory} " +
+                  "does not match any resolved artifact, so there is no URL to " +
+                  "fetch it from in the sandbox. This usually means sbt's boot " +
+                  "directory holds something the `org.scala-sbt:sbt` / " +
+                  "scalaInstance resolutions don't cover; please report it."
+              )
+          }
+        }
+      }
+    }
+
+    lockFile = SbtLockFile(
+      version = 9,
+      kind = "sbt",
+      sources = manifest.modules.flatMap(_.sources).distinct.sorted,
+      resourceDirs = manifest.modules.flatMap(_.resourceDirs).distinct.sorted,
+      modules = moduleLocks.toMap,
+      pluginDependencies = pluginEntries,
+      scanKeys = scanKeys,
+      extraDependencies = extraEntries,
+      sbt = SbtToolchainLock(
+        sbtVersion = manifest.sbtVersion,
+        scalaBootVersion = manifest.scalaBootVersion,
+        launcherJar = launcherEntry,
+        bootFiles = bootFileEntries,
+        bootCoursierCache = sortedEntries(bootCacheEntries),
+        scalaInstance = scalaInstanceEntries,
+        compilerBridge = bridgeEntries
+      )
+    )
+  } yield lockfilePrinter.print(lockFile.asJson) + "\n"
+}
+
+def lockSbt(opts: LockSbtOptions): IO[ExitCode] = withHashCache {
+  given Repos = Repos(opts.repository.distinct, opts.noDefaultRepositories)
+  for {
+    cwd <- Files[IO].currentWorkingDirectory
+    lockfilePath = opts.output match {
+      case Some(out) =>
+        val p = Path(out)
+        if (p.isAbsolute) p else cwd / p
+      case None => cwd / "scala.lock.json"
+    }
+    existing <- Files[IO]
+      .exists(lockfilePath)
+      .ifM(readFile(lockfilePath), IO.pure(""))
+    persistedScanKeys = parseJson(existing).toOption
+      .flatMap(_.hcursor.get[List[String]]("scanKeys").toOption)
+      .getOrElse(Nil)
+    code <- resolveScanKeys(
+      opts.scanKey,
+      opts.clearScanKeys,
+      persistedScanKeys
+    ) match {
+      case Left(msg)       => error(msg).as(ExitCode.Error)
+      case Right(scanKeys) =>
+        for {
+          _ <- info(
+            s"Scanning keys: ${C.bold}${scanKeys.mkString(", ")}${C.reset}"
+          ).whenA(scanKeys.nonEmpty)
+          _ <- step("Reading the sbt build...")
+          manifest <- runSbtManifest(cwd, scanKeys)
+          content <- computeSbtLock(manifest, scanKeys)
+          _ <-
+            if (existing == content) info("Lock is up to date.")
+            else
+              step("Writing lockfile...") *>
+                writeFile(lockfilePath, content) *>
+                success(s"Wrote ${C.bold}${lockfilePath.fileName}${C.reset}")
+        } yield ExitCode.Success
+    }
+  } yield code
+}
+
 // --- Main ---
 
 /** Run an `IO[ExitCode]` and exit the JVM with the resulting code. We bridge
@@ -2714,20 +4178,32 @@ object ScalaCliNix extends CommandsEntryPoint {
   override def progName: String = "scala-cli-nix"
   override def description: String = "Nix packaging for scala-cli apps"
   override def commands: Seq[Command[?]] =
-    Seq(InitCommand, LockCommand, LockCoordsCommand, DedupCacheCommand)
+    Seq(
+      InitCommand,
+      LockCommand,
+      LockSbtCommand,
+      LockCoordsCommand,
+      DedupCacheCommand
+    )
   override def enableCompleteCommand: Boolean = true
   override def enableCompletionsCommand: Boolean = true
 
   private object InitCommand extends Command[InitOptions] {
     override def name: String = "init"
     override def run(options: InitOptions, args: RemainingArgs): Unit =
-      runIO(init(args.remaining.toList, options.ref))
+      runIO(init(args.remaining.toList, options))
   }
 
   private object LockCommand extends Command[LockOptions] {
     override def name: String = "lock"
     override def run(options: LockOptions, args: RemainingArgs): Unit =
       runIO(lock(args.remaining.toList, options.src))
+  }
+
+  private object LockSbtCommand extends Command[LockSbtOptions] {
+    override def name: String = "lock-sbt"
+    override def run(options: LockSbtOptions, args: RemainingArgs): Unit =
+      runIO(lockSbt(options))
   }
 
   private object LockCoordsCommand extends Command[LockCoordsOptions] {
